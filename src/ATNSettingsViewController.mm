@@ -345,14 +345,17 @@ static NSString *ATNFormatBytes(long long b) {
         bLbl.numberOfLines = 0;
         bLbl.text = @"변경된 네트워크 설정은 앱 재시작 후 적용됩니다.";
 
-        UIButton *quitBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIButtonConfiguration *btnCfg = [UIButtonConfiguration filledButtonConfiguration];
+        btnCfg.baseBackgroundColor = UIColor.systemOrangeColor;
+        btnCfg.baseForegroundColor = UIColor.whiteColor;
+        btnCfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+        btnCfg.contentInsets = NSDirectionalEdgeInsetsMake(5.0, 10.0, 5.0, 10.0);
+        btnCfg.attributedTitle = [[NSAttributedString alloc] initWithString:@"앱 종료" attributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold],
+            NSForegroundColorAttributeName: UIColor.whiteColor,
+        }];
+        UIButton *quitBtn = [UIButton buttonWithConfiguration:btnCfg primaryAction:nil];
         quitBtn.translatesAutoresizingMaskIntoConstraints = NO;
-        [quitBtn setTitle:@"앱 종료" forState:UIControlStateNormal];
-        quitBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
-        quitBtn.backgroundColor = UIColor.systemOrangeColor;
-        [quitBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        quitBtn.layer.cornerRadius = 8.0;
-        quitBtn.contentEdgeInsets = UIEdgeInsetsMake(5.0, 10.0, 5.0, 10.0);
         [quitBtn addTarget:self action:@selector(quitAppTapped) forControlEvents:UIControlEventTouchUpInside];
 
         [banner addSubview:bLbl];
