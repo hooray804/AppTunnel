@@ -10,7 +10,8 @@
   - `.conf` 프로필을 앱 내부 사용자 공간에서 직접 구동하고, 로컬 인증 프록시(SOCKS5 / HTTP CONNECT)로 앱 트래픽을 라우팅합니다.
   - 외부 SOCKS5 / HTTP / HTTPS 프록시 서버 직접 연결도 지원합니다.
 - **범용 호환성 설계**:
-  - `NSURLSessionConfiguration` / `NSURLSession` 스위즐링과 `WKWebsiteDataStore` 동적 후킹(`WebKit` 강제 링크 없음)을 함께 지원해 인앱 웹뷰/OAuth 로그인까지 터널링합니다.
+  - `NSURLSessionConfiguration` / `NSURLSession` 스위즐링과 `WKWebView` / `WKWebsiteDataStore` 동적 후킹(`WebKit` 강제 링크 없음)을 함께 지원해 인앱 웹뷰/OAuth 로그인까지 터널링합니다. WebKit 네트워크 프로세스는 프록시 인증 정보를 보내지 않으므로 WireGuard 모드에서는 웹뷰 전용 로컬 리스너를 사용합니다.
+  - **확장 라우팅**(기본 켬, WireGuard 모드): Cronet/Chromium 등 자체 네트워크 엔진이 여는 BSD 소켓(`connect`)을 앱 자체 바이너리 범위에서만 재바인딩해 터널로 보내고, QUIC(UDP/443)은 막아 TCP로 강제합니다. `NWConnection`은 Network.framework 기본 privacy context 프록시로 처리합니다. 시스템 라이브러리와 AppTunnel 자신은 건드리지 않습니다.
   - `localhost`, `.local`, `127.0.0.1`, `::1`, `home.arpa` 등 LAN/로컬 도메인을 자동 우회해 AirPlay, Chromecast, 로컬 OAuth 콜백과 충돌하지 않습니다.
   - **엄격 차단 모드(Fail-Closed)**와 **호환성 모드(Best-Effort)**를 설정에서 전환할 수 있습니다.
   - `.appex` 확장 프로세스는 자동 건너뛰며, 시스템 데몬(패스키, Apple Pay, StoreKit, CloudKit, APNs, 외부 앱 실행 `openURL:`)에 간섭하지 않습니다.
@@ -39,12 +40,15 @@ AppTunnel/
 │   ├── socks5.go               # RFC 1928/1929 인증 SOCKS5 핸들러
 │   ├── httpconnect.go          # HTTP/1.1 Basic 인증 CONNECT 핸들러
 │   ├── tunnel.go               # wireguard-go + gVisor netstack 터널 코어
+│   ├── redirect.go / aux.go    # 투명 소켓 리다이렉트 · WebKit 전용 리스너
 │   ├── capi.go                 # C ABI 브리지 (c-archive)
 │   ├── tunnel_test.go          # 엔진 단위 테스트
 │   └── build-engine.sh         # iOS arm64 정적 라이브러리 빌드 스크립트
 ├── src/                        # Objective-C++ 런타임 후킹 및 한국어 설정 UI
 │   ├── ATNEngineBridge.h       # Go C ABI 헤더
 │   ├── ATNCore.h / .mm         # 런타임 스위즐링, Keychain, 네트워크 경로 감시
+│   ├── ATNSocketHooks.h/.mm    # 앱 이미지 한정 connect/sendto 심볼 재바인딩
+│   ├── ATNSocketPolicy.h/.c    # 소켓 리다이렉트·UDP 차단 정책 (tests/에서 호스트 테스트)
 │   ├── ATNTriggerManager.h/.mm # 3손가락 제스처 및 플로팅 버튼 관리
 │   └── ATNSettingsViewController.h/.mm  # 설정 대시보드 및 진단 UI
 ├── Makefile                    # 순수 Theos library.mk 빌드 설정

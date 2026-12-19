@@ -146,6 +146,7 @@ static NSString *ATNFormatBytes(long long b) {
 @property(nonatomic, strong) UISwitch *lanBypassSwitch;
 @property(nonatomic, strong) UISwitch *strictSwitch;
 @property(nonatomic, strong) UISwitch *floatingSwitch;
+@property(nonatomic, strong) UISwitch *extendedSwitch;
 
 @property(nonatomic, copy, nullable) NSDictionary *wgSummary;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *checks;
@@ -187,6 +188,7 @@ static NSString *ATNFormatBytes(long long b) {
     self.lanBypassSwitch = [self makeSwitch:ATNSettingBypassLAN() action:@selector(compatSwitchChanged:)];
     self.strictSwitch = [self makeSwitch:ATNSettingStrictFailClosed() action:@selector(compatSwitchChanged:)];
     self.floatingSwitch = [self makeSwitch:ATNSettingFloatingButton() action:@selector(floatingChanged:)];
+    self.extendedSwitch = [self makeSwitch:ATNSettingExtendedRouting() action:@selector(compatSwitchChanged:)];
 
     self.modeControl = [[UISegmentedControl alloc] initWithItems:@[@"WireGuard", @"HTTP", @"HTTPS", @"SOCKS5"]];
     self.modeControl.selectedSegmentIndex = [self indexForMode:ATNSettingMode()];
@@ -283,6 +285,7 @@ static NSString *ATNFormatBytes(long long b) {
     self.lanBypassSwitch.on = ATNSettingBypassLAN();
     self.strictSwitch.on = ATNSettingStrictFailClosed();
     self.floatingSwitch.on = ATNSettingFloatingButton();
+    self.extendedSwitch.on = ATNSettingExtendedRouting();
     self.passField.placeholder = ATNHasStoredProxyPassword() ? @"저장됨 (변경 시 입력)" : @"선택 사항";
     [self rebuildHeaderCard];
     [self.tableView reloadData];
@@ -493,6 +496,7 @@ static NSString *ATNFormatBytes(long long b) {
 - (void)compatSwitchChanged:(UISwitch *)sw {
     if (sw == self.webViewSwitch) ATNSetSettingWebViewProxy(sw.on);
     else if (sw == self.lanBypassSwitch) ATNSetSettingBypassLAN(sw.on);
+    else if (sw == self.extendedSwitch) ATNSetSettingExtendedRouting(sw.on);
     else if (sw == self.strictSwitch) ATNSetSettingStrictFailClosed(sw.on);
     ATNShowToast(@"앱 재시작 후 적용됩니다");
     [self rebuildHeaderCard];
@@ -732,7 +736,7 @@ static NSString *ATNFormatBytes(long long b) {
         case ATNSectionProfileOrServer:
             if ([self isWGSelected]) return self.wgSummary ? 4 : 2;
             return 5;
-        case ATNSectionCompatibility: return 4;
+        case ATNSectionCompatibility: return 5;
         case ATNSectionDiagnostics:
             return (ATNIsActiveThisLaunch() && [ATNActiveMode() isEqualToString:ATNModeWireGuard]) ? 4 : 3;
         default: return 0;
@@ -753,7 +757,7 @@ static NSString *ATNFormatBytes(long long b) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
     if (section == ATNSectionCompatibility) {
-        return @"패스키, Apple Pay, 푸시 알림 등 시스템 데몬 기능은 자동으로 우회되어 정상 동작합니다. 볼륨 업·다운·업·다운 단축 입력은 언제나 사용할 수 있습니다.";
+        return @"확장 라우팅은 자체 네트워크 엔진(Chromium/Cronet 등)을 쓰는 앱의 연결까지 터널로 보내고 QUIC(UDP)을 TCP로 강제합니다. 유튜브·유튜브 뮤직 재생처럼 API와 미디어가 다른 경로로 나가는 앱에 필요합니다. 패스키, Apple Pay, 푸시 알림 등 시스템 데몬 기능은 자동으로 우회되어 정상 동작합니다. 볼륨 업·다운·업·다운 단축 입력은 언제나 사용할 수 있습니다.";
     }
     return nil;
 }
@@ -861,6 +865,10 @@ static NSString *ATNFormatBytes(long long b) {
                 cell.textLabel.text = @"엄격 차단 모드 (Fail-Closed)";
                 cell.detailTextLabel.text = @"터널 실패 시 직접 연결 우회를 차단 (끄면 호환성 우선)";
                 cell.accessoryView = self.strictSwitch;
+            } else if (indexPath.row == 3) {
+                cell.textLabel.text = @"확장 라우팅 (앱 자체 네트워크 엔진)";
+                cell.detailTextLabel.text = @"Cronet·소켓·NWConnection 연결도 터널로, QUIC 차단 (WireGuard 모드)";
+                cell.accessoryView = self.extendedSwitch;
             } else {
                 cell.textLabel.text = @"플로팅 빠른 설정 버튼 표시";
                 cell.detailTextLabel.text = @"화면 가장자리에 드래그 가능한 상태 아이콘 표시";

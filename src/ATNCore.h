@@ -47,6 +47,11 @@ void ATNSetSettingBypassLAN(BOOL enabled);
 BOOL ATNSettingStrictFailClosed(void);
 void ATNSetSettingStrictFailClosed(BOOL enabled);
 
+// Extended routing: app-owned sockets (Cronet etc.) via the tunnel, QUIC
+// blocked, and Network.framework's default privacy context proxied.
+BOOL ATNSettingExtendedRouting(void);
+void ATNSetSettingExtendedRouting(BOOL enabled);
+
 BOOL ATNSettingFloatingButton(void);
 void ATNSetSettingFloatingButton(BOOL enabled);
 

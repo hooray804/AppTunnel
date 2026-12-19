@@ -1,5 +1,6 @@
 #import "ATNCore.h"
 #import "ATNEngineBridge.h"
+#import "ATNSocketHooks.h"
 #import "ATNTriggerManager.h"
 
 #import <Network/Network.h>
@@ -32,7 +33,16 @@ static BOOL gActive = NO;
 static BOOL gStrictFailClosed = YES;
 static BOOL gBypassLAN = YES;
 static BOOL gWebViewProxy = YES;
+static BOOL gExtendedRouting = YES;
 static BOOL gBlockTraffic = NO;
+static BOOL gPrivacyContextProxied = NO;
+
+// Launch-lifetime loopback listeners reserved here and handed to the engine
+// (redirect IPv4, redirect IPv6, WebKit); -1 once handed over.
+static int gAuxFD[3] = {-1, -1, -1};
+static int gRedirectPort4 = 0;
+static int gRedirectPort6 = 0;
+static int gWebKitPort = 0;
 
 static NSString *gActiveMode = @"";
 static int gLocalPort = -1;
@@ -85,6 +95,9 @@ void ATNSetSettingBypassLAN(BOOL enabled) { SavePref(@"bypassLAN", @(enabled)); 
 BOOL ATNSettingStrictFailClosed(void) { return BoolPref(@"strictFailClosed", YES); }
 void ATNSetSettingStrictFailClosed(BOOL enabled) { SavePref(@"strictFailClosed", @(enabled)); }
 
+BOOL ATNSettingExtendedRouting(void) { return BoolPref(@"extendedRouting", YES); }
+void ATNSetSettingExtendedRouting(BOOL enabled) { SavePref(@"extendedRouting", @(enabled)); }
+
 BOOL ATNSettingFloatingButton(void) { return BoolPref(@"floatingButton", NO); }
 void ATNSetSettingFloatingButton(BOOL enabled) {
     SavePref(@"floatingButton", @(enabled));
@@ -123,6 +136,7 @@ static NSDictionary *NetworkSettingsSnapshot(void) {
         @"webViewProxy": @(ATNSettingWebViewProxy()),
         @"bypassLAN": @(ATNSettingBypassLAN()),
         @"strictFailClosed": @(ATNSettingStrictFailClosed()),
+        @"extendedRouting": @(ATNSettingExtendedRouting()),
         @"secretsRev": @([LoadPrefs()[@"secretsRev"] integerValue]),
     } mutableCopy];
     if (![mode isEqualToString:ATNModeWireGuard]) {
@@ -354,6 +368,24 @@ BOOL ATNSaveConnectionSettings(NSString *mode,
 - (void)stopLoading {}
 @end
 
+// Failover policy and exclusions shared by every proxy configuration.
+// Loopback is always excluded (the proxy hop itself must never be proxied);
+// LAN names only when LAN bypass is on.
+static void ConfigureProxyOptions(id proxy) {
+    fnSetFailover((__bridge void *)proxy, !gStrictFailClosed);
+    if (!fnAddExcludedDomain) return;
+    static const char *kLoopback[] = {"localhost", "127.0.0.1", "::1"};
+    static const char *kLAN[] = {"local", "home.arpa"};
+    for (size_t i = 0; i < sizeof(kLoopback) / sizeof(kLoopback[0]); i++) {
+        fnAddExcludedDomain((__bridge void *)proxy, kLoopback[i]);
+    }
+    if (gBypassLAN) {
+        for (size_t i = 0; i < sizeof(kLAN) / sizeof(kLAN[0]); i++) {
+            fnAddExcludedDomain((__bridge void *)proxy, kLAN[i]);
+        }
+    }
+}
+
 static id CachedProxyConfig(void) {
     static id cached = nil;
     static dispatch_once_t once;
@@ -378,15 +410,34 @@ static id CachedProxyConfig(void) {
             if (proxy && gExtUser) fnSetUserPass((__bridge void *)proxy, gExtUser, gExtPass ?: "");
         }
         if (proxy) {
-            fnSetFailover((__bridge void *)proxy, !gStrictFailClosed);
-            if (gBypassLAN && fnAddExcludedDomain) {
-                static const char *kLocalDomains[] = {
-                    "localhost", "local", "127.0.0.1", "::1", "home.arpa"
-                };
-                for (size_t i = 0; i < sizeof(kLocalDomains) / sizeof(kLocalDomains[0]); i++) {
-                    fnAddExcludedDomain((__bridge void *)proxy, kLocalDomains[i]);
-                }
-            }
+            ConfigureProxyOptions(proxy);
+            cached = proxy;
+        }
+    });
+    return cached;
+}
+
+// Proxy for WKWebView. WebKit's network process never sends proxy
+// credentials (SOCKS5 offers only "no auth", HTTP CONNECT omits
+// Proxy-Authorization), so in WireGuard mode it gets a dedicated loopback
+// listener that needs none. External proxies are passed through as-is; one
+// that requires authentication cannot serve WKWebView (Apple limitation).
+static id WebKitProxyConfig(void) {
+    static id cached = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (gBlockTraffic) return;
+        if (![gActiveMode isEqualToString:ATNModeWireGuard]) {
+            cached = CachedProxyConfig();
+            return;
+        }
+        if (gWebKitPort <= 0) return;
+        char portBuf[8];
+        snprintf(portBuf, sizeof(portBuf), "%d", gWebKitPort);
+        nw_endpoint_t ep = nw_endpoint_create_host("127.0.0.1", portBuf);
+        id proxy = ep ? (__bridge_transfer id)fnCreateSOCKS5((__bridge void *)ep) : nil;
+        if (proxy) {
+            ConfigureProxyOptions(proxy);
             cached = proxy;
         }
     });
@@ -420,6 +471,26 @@ static id EffectiveProxyConfig(void) {
     return proxy;
 }
 
+static id EffectiveWebKitProxyConfig(void) {
+    id proxy = WebKitProxyConfig();
+    if (!proxy && gStrictFailClosed) proxy = BlackholeProxyConfig();
+    return proxy;
+}
+
+// Network.framework's default privacy context covers NWConnection and other
+// in-process users of Network.framework that never see an
+// NSURLSessionConfiguration (iOS 17+, looked up dynamically because the
+// build SDK predates it).
+static void ApplyDefaultPrivacyContextProxy(void) {
+    typedef void (*ATNPrivacyAddProxyFn)(void *context, void *proxy);
+    ATNPrivacyAddProxyFn addProxy = (ATNPrivacyAddProxyFn)dlsym(RTLD_DEFAULT, "nw_privacy_context_add_proxy");
+    void *defaultContext = dlsym(RTLD_DEFAULT, "_nw_privacy_context_default_context");
+    id proxy = EffectiveProxyConfig();
+    if (!addProxy || !defaultContext || !proxy) return;
+    addProxy(defaultContext, (__bridge void *)proxy);
+    gPrivacyContextProxied = YES;
+}
+
 static void ApplyProxyToConfig(NSURLSessionConfiguration *config) {
     if (!gActive || ![config isKindOfClass:NSURLSessionConfiguration.class]) return;
     @try {
@@ -440,13 +511,20 @@ static void ApplyProxyToConfig(NSURLSessionConfiguration *config) {
     }
 }
 
+static const void *kATNStoreProxiedKey = &kATNStoreProxiedKey;
+
+// Proxies must be on the data store before its first load: WebKit keeps
+// pooled connections to hosts it already contacted (WebKit bug 316948).
+// Applied once per store; re-applying would churn the network session.
 static void ApplyProxyToWebDataStore(id dataStore) {
     if (!gActive || !gWebViewProxy || !dataStore) return;
     if (![dataStore respondsToSelector:selSetProxyConfigs]) return;
+    if (objc_getAssociatedObject(dataStore, kATNStoreProxiedKey)) return;
     @try {
-        id proxy = EffectiveProxyConfig();
+        id proxy = EffectiveWebKitProxyConfig();
         if (proxy) {
             ((void (*)(id, SEL, id))objc_msgSend)(dataStore, selSetProxyConfigs, @[proxy]);
+            objc_setAssociatedObject(dataStore, kATNStoreProxiedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             atomic_fetch_add(&gWebViewsHooked, 1);
         }
     } @catch (NSException *ex) {
@@ -477,6 +555,9 @@ static void (*origSetHTTP3)(id, SEL, BOOL);
 static id (*origWKDefaultStore)(id, SEL);
 static id (*origWKNonPersistentStore)(id, SEL);
 static id (*origWKStoreForID)(id, SEL, id);
+static id (*origWKWebViewInitFrame)(id, SEL, CGRect, id);
+static id (*origWKWebViewInitCoder)(id, SEL, id);
+static void (*origWKSetProxyConfigs)(id, SEL, id);
 
 static id HookDefaultConfig(id self, SEL _cmd) {
     NSURLSessionConfiguration *c = origDefaultConfig(self, _cmd);
@@ -566,6 +647,37 @@ static id HookWKStoreForID(id self, SEL _cmd, id identifier) {
     return store;
 }
 
+static id WebDataStoreOfConfiguration(id configuration) {
+    SEL sel = NSSelectorFromString(@"websiteDataStore");
+    if (!configuration || ![configuration respondsToSelector:sel]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(configuration, sel);
+}
+
+// The common path - [[WKWebView alloc] initWithFrame:configuration:] with a
+// fresh WKWebViewConfiguration - gets its store from WebKit's C++ side and
+// never calls +defaultDataStore, so the class-method hooks alone missed it.
+// The configuration's store is proxied right before the web view exists.
+static id HookWKWebViewInitFrame(id self, SEL _cmd, CGRect frame, id configuration) {
+    ApplyProxyToWebDataStore(WebDataStoreOfConfiguration(configuration));
+    return origWKWebViewInitFrame(self, _cmd, frame, configuration);
+}
+
+static id HookWKWebViewInitCoder(id self, SEL _cmd, id coder) {
+    id view = origWKWebViewInitCoder(self, _cmd, coder);
+    SEL cfgSel = NSSelectorFromString(@"configuration");
+    if (view && [view respondsToSelector:cfgSel]) {
+        ApplyProxyToWebDataStore(WebDataStoreOfConfiguration(((id (*)(id, SEL))objc_msgSend)(view, cfgSel)));
+    }
+    return view;
+}
+
+// Keep the tunnel proxy when the app (e.g. a browser with its own proxy
+// option) assigns or clears proxyConfigurations later.
+static void HookWKSetProxyConfigs(id self, SEL _cmd, id configs) {
+    id ours = (gActive && gWebViewProxy) ? EffectiveWebKitProxyConfig() : nil;
+    origWKSetProxyConfigs(self, _cmd, ours ? @[ours] : configs);
+}
+
 static void InstallNetworkHooks(void) {
     Class cfgMeta = object_getClass(NSURLSessionConfiguration.class);
     Class sesMeta = object_getClass(NSURLSession.class);
@@ -577,16 +689,25 @@ static void InstallNetworkHooks(void) {
     origSessionWithDelegate = (id (*)(id, SEL, id, id, id))ReplaceIMP(sesMeta, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)HookSessionWithDelegate);
     origSharedSession = (id (*)(id, SEL))ReplaceIMP(sesMeta, @selector(sharedSession), (IMP)HookSharedSession);
 
-    if (gStrictFailClosed) {
-        SEL setHTTP3 = NSSelectorFromString(@"setAssumesHTTP3Capable:");
-        if ([NSMutableURLRequest instancesRespondToSelector:setHTTP3]) {
-            origSetHTTP3 = (void (*)(id, SEL, BOOL))ReplaceIMP(NSMutableURLRequest.class, setHTTP3, (IMP)HookSetHTTP3);
-        }
+    // HTTP/3 is UDP and cannot ride a SOCKS5/CONNECT proxy; keep requests on
+    // TCP in every mode, not only strict.
+    SEL setHTTP3 = NSSelectorFromString(@"setAssumesHTTP3Capable:");
+    if ([NSMutableURLRequest instancesRespondToSelector:setHTTP3]) {
+        origSetHTTP3 = (void (*)(id, SEL, BOOL))ReplaceIMP(NSMutableURLRequest.class, setHTTP3, (IMP)HookSetHTTP3);
     }
 
+    if (gExtendedRouting) ApplyDefaultPrivacyContextProxy();
+
     if (gWebViewProxy) {
+        // Apps launched through LiveContainer (or that load WebKit lazily)
+        // have not loaded WebKit yet when this constructor runs, so the
+        // classes below would not exist and nothing would be hooked.
+        dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_LAZY);
         Class wkStore = NSClassFromString(@"WKWebsiteDataStore");
         if (wkStore) {
+            if ([wkStore instancesRespondToSelector:selSetProxyConfigs]) {
+                origWKSetProxyConfigs = (void (*)(id, SEL, id))ReplaceIMP(wkStore, selSetProxyConfigs, (IMP)HookWKSetProxyConfigs);
+            }
             Class wkMeta = object_getClass(wkStore);
             SEL defSel = NSSelectorFromString(@"defaultDataStore");
             SEL nonPersSel = NSSelectorFromString(@"nonPersistentDataStore");
@@ -597,30 +718,67 @@ static void InstallNetworkHooks(void) {
                 origWKStoreForID = (id (*)(id, SEL, id))ReplaceIMP(wkMeta, idSel, (IMP)HookWKStoreForID);
             }
         }
+        Class wkView = NSClassFromString(@"WKWebView");
+        if (wkView) {
+            origWKWebViewInitFrame = (id (*)(id, SEL, CGRect, id))ReplaceIMP(
+                wkView, NSSelectorFromString(@"initWithFrame:configuration:"), (IMP)HookWKWebViewInitFrame);
+            origWKWebViewInitCoder = (id (*)(id, SEL, id))ReplaceIMP(
+                wkView, @selector(initWithCoder:), (IMP)HookWKWebViewInitCoder);
+        }
     }
 }
 
 #pragma mark - Engine Lifecycle
 
-static BOOL ReserveLoopbackSocket(void) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return NO;
+// Binds and listens on an ephemeral loopback port; connections queue in the
+// backlog until the engine adopts the fd. Returns the fd or -1.
+static int ReserveLoopbackListener(int family, int *portOut) {
+    int fd = socket(family, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    struct sockaddr_in sin = {};
-    sin.sin_len = sizeof(sin);
-    sin.sin_family = AF_INET;
-    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socklen_t len = sizeof(sin);
-    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0 ||
-        listen(fd, 256) != 0 ||
-        getsockname(fd, (struct sockaddr *)&sin, &len) != 0) {
-        close(fd);
-        return NO;
+    struct sockaddr_storage ss = {};
+    socklen_t len = 0;
+    if (family == AF_INET6) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
+        sin6->sin6_len = sizeof(*sin6);
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_addr = in6addr_loopback;
+        len = sizeof(*sin6);
+    } else {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
+        sin->sin_len = sizeof(*sin);
+        sin->sin_family = AF_INET;
+        sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        len = sizeof(*sin);
     }
+    if (bind(fd, (struct sockaddr *)&ss, len) != 0 ||
+        listen(fd, 256) != 0 ||
+        getsockname(fd, (struct sockaddr *)&ss, &len) != 0) {
+        close(fd);
+        return -1;
+    }
+    *portOut = family == AF_INET6 ? ntohs(((struct sockaddr_in6 *)&ss)->sin6_port)
+                                  : ntohs(((struct sockaddr_in *)&ss)->sin_port);
+    return fd;
+}
+
+static BOOL ReserveLoopbackSocket(void) {
+    int port = 0;
+    int fd = ReserveLoopbackListener(AF_INET, &port);
+    if (fd < 0) return NO;
     gReservedFD = fd;
-    gLocalPort = ntohs(sin.sin_port);
+    gLocalPort = port;
     return YES;
+}
+
+// Hands the aux listeners to the engine once. Runs on gSerialQueue, never
+// from the constructor: Go exports must not be called before the c-archive
+// runtime has finished initializing.
+static void HandOffAuxListeners(void) {
+    if (gAuxFD[0] < 0 && gAuxFD[1] < 0 && gAuxFD[2] < 0) return;
+    ATN_StartAux(gAuxFD[0], gAuxFD[1], gAuxFD[2]);
+    gAuxFD[0] = gAuxFD[1] = gAuxFD[2] = -1;
 }
 
 static void FillRandomHex(char out[33]) {
@@ -635,6 +793,7 @@ static void FillRandomHex(char out[33]) {
 
 static void SetTunnelState(ATNTunnelState state) {
     atomic_store(&gState, state);
+    ATNSocketHooksSetTunnelRunning(state == ATNTunnelStateRunning);
     ATNTriggerRefreshStatus();
 }
 
@@ -662,6 +821,7 @@ static void ScheduleEngineRetry(void) {
 
 static void StartWGEngineAsync(void) {
     dispatch_async(gSerialQueue, ^{
+        HandOffAuxListeners();
         ATNTunnelState st = ATNCurrentState();
         if (st == ATNTunnelStateRunning) return;
         OSStatus vaultSt = errSecSuccess;
@@ -811,6 +971,9 @@ NSDictionary *ATNHookCounters(void) {
         @"webviews": @(atomic_load(&gWebViewsHooked)),
         @"blocked": @(atomic_load(&gBlockedRequests)),
         @"rebinds": @(atomic_load(&gRebindCount)),
+        @"privacyContext": @(gPrivacyContextProxied),
+        @"webkitPort": @(gWebKitPort),
+        @"socket": ATNSocketHookCounters(),
     };
 }
 
@@ -857,14 +1020,19 @@ NSString *ATNBuildDiagnosticsReport(NSDictionary<NSString *, NSString *> *extraC
     if ([st[@"running"] boolValue]) {
         [lines addObject:[NSString stringWithFormat:@"WireGuard: handshake %@s ago | wgRx %@ B | wgTx %@ B | uptime %@s",
             st[@"handshakeAgeSec"] ?: @-1, st[@"wgRxBytes"] ?: @0, st[@"wgTxBytes"] ?: @0, st[@"uptimeSec"] ?: @0]];
-        [lines addObject:[NSString stringWithFormat:@"Proxy: active %@ total %@ failed %@ dnsErr %@ | socks %@ http %@",
+        [lines addObject:[NSString stringWithFormat:@"Proxy: active %@ total %@ failed %@ dnsErr %@ | socks %@ http %@ | redirect %@ webkit %@",
             st[@"active"] ?: @0, st[@"total"] ?: @0, st[@"failed"] ?: @0, st[@"dnsErrors"] ?: @0,
-            st[@"socks"] ?: @0, st[@"http"] ?: @0]];
+            st[@"socks"] ?: @0, st[@"http"] ?: @0, st[@"redirect"] ?: @0, st[@"webkit"] ?: @0]];
     }
 
     NSDictionary *c = ATNHookCounters();
     [lines addObject:[NSString stringWithFormat:@"Hooks: configs %@ | sessions %@ | webviews %@ | blocked %@ | rebinds %@",
         c[@"configs"], c[@"sessions"], c[@"webviews"], c[@"blocked"], c[@"rebinds"]]];
+    NSDictionary *sk = c[@"socket"];
+    [lines addObject:[NSString stringWithFormat:@"Extended: %@ | NWContext %@ | WebKit port %@ | sockets %@ (images %@, slots %@) redirected %@ tcpBlocked %@ udpBlocked %@",
+        ATNSettingExtendedRouting() ? @"on" : @"off", [c[@"privacyContext"] boolValue] ? @"yes" : @"no",
+        c[@"webkitPort"], [sk[@"installed"] boolValue] ? @"hooked" : @"off", sk[@"images"], sk[@"slots"],
+        sk[@"redirected"], sk[@"tcpBlocked"], sk[@"udpBlocked"]]];
 
     for (NSString *k in [extraChecks.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         [lines addObject:[NSString stringWithFormat:@"Check.%@: %@", k, extraChecks[k]]];
@@ -892,6 +1060,7 @@ static void ATNEntryPoint(void) {
         gStrictFailClosed = ATNSettingStrictFailClosed();
         gBypassLAN = ATNSettingBypassLAN();
         gWebViewProxy = ATNSettingWebViewProxy();
+        gExtendedRouting = ATNSettingExtendedRouting();
         gActiveMode = ATNSettingMode();
 
         if (![gActiveMode isEqualToString:ATNModeWireGuard]) {
@@ -908,9 +1077,20 @@ static void ATNEntryPoint(void) {
             InstallNetworkHooks();
             return;
         }
+        if (gExtendedRouting) {
+            gAuxFD[0] = ReserveLoopbackListener(AF_INET, &gRedirectPort4);
+            gAuxFD[1] = ReserveLoopbackListener(AF_INET6, &gRedirectPort6);
+        }
+        if (gWebViewProxy) gAuxFD[2] = ReserveLoopbackListener(AF_INET, &gWebKitPort);
+
         gActive = YES;
         SetTunnelState(ATNTunnelStateStarting);
         InstallNetworkHooks();
+        if (gExtendedRouting) {
+            // A missing listener (port 0) makes the policy block that family
+            // in strict mode and pass it in best-effort mode.
+            ATNSocketHooksInstall(gRedirectPort4, gRedirectPort6, gStrictFailClosed, gBypassLAN);
+        }
 
         char envProxy[128];
         snprintf(envProxy, sizeof(envProxy), "http://%s:%s@127.0.0.1:%d", gLocalUser, gLocalPass, gLocalPort);
