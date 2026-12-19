@@ -208,12 +208,9 @@ func (s *auxServer) healthCheck() {
 	s.mu.Lock()
 	ln := s.ln
 	s.mu.Unlock()
-	probe, err := net.DialTimeout(s.network, net.JoinHostPort(s.host, strconv.Itoa(s.port)), 300*time.Millisecond)
-	if err != nil {
+	if probeLoopback(s.network, s.host, s.port) {
 		s.relisten(ln)
-		return
 	}
-	resetClose(probe)
 }
 
 func (s *auxServer) Close() {

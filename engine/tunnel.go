@@ -49,6 +49,7 @@ type tunnelStats struct {
 	relistens   atomic.Int64
 	redirConns  atomic.Int64
 	webConns    atomic.Int64
+	healed      atomic.Int64
 }
 
 type Tunnel struct {
@@ -71,6 +72,9 @@ type Tunnel struct {
 	// netstack dialer in production and is swappable in tests.
 	dial  func(ctx context.Context, network, addr string) (net.Conn, error)
 	stats tunnelStats
+
+	// healthHook runs on every watchdog tick (aux listener checks).
+	healthHook func()
 }
 
 func resolveEndpointAddr(host string, port int, timeout time.Duration) (netip.AddrPort, error) {
@@ -141,8 +145,10 @@ func NewTunnel(cfg *TunnelConfig, user, pass string, prebound net.Listener, fall
 		conns:        make(map[net.Conn]struct{}),
 		dialTimeout:  15 * time.Second,
 		dial:         netStack.DialContext,
+		healthHook:   auxHealthCheck,
 	}
 	go t.acceptLoop(ln)
+	go t.watchdog(watchdogInterval)
 	return t, nil
 }
 
@@ -184,15 +190,34 @@ func (t *Tunnel) untrackConn(c net.Conn) {
 }
 
 // isTransientAcceptErr reports accept errors that do not mean the listening
-// socket itself is dead (fd exhaustion, aborted handshakes, deadlines).
-// Rebinding on these would needlessly release the loopback port.
+// socket itself is dead (fd exhaustion, deadlines). Rebinding on these would
+// needlessly release the loopback port. ECONNABORTED is deliberately absent:
+// it is what iOS returns for sockets reclaimed while the app was suspended,
+// and Go's poller already retries the benign per-connection variant itself.
 func isTransientAcceptErr(err error) bool {
 	if isTimeoutErr(err) {
 		return true
 	}
 	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
 		errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.ENOMEM) ||
-		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EINTR)
+		errors.Is(err, syscall.EINTR)
+}
+
+// listenerLooksDead reports whether a probe dial failure means nothing is
+// listening on the port any more. Other failures (fd exhaustion, a full
+// backlog) must not trigger a rebind, which would release the port.
+func listenerLooksDead(err error) bool {
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET)
+}
+
+// probeLoopback dials a loopback listener and reports whether it is dead.
+func probeLoopback(network, host string, port int) bool {
+	c, err := net.DialTimeout(network, net.JoinHostPort(host, strconv.Itoa(port)), 500*time.Millisecond)
+	if err != nil {
+		return listenerLooksDead(err)
+	}
+	resetClose(c)
+	return false
 }
 
 func (t *Tunnel) acceptLoop(ln net.Listener) {
@@ -284,15 +309,110 @@ func (t *Tunnel) Rebind() error {
 	if err == nil {
 		t.stats.rebinds.Add(1)
 	}
+	t.checkListener()
+	return err
+}
+
+// checkListener re-binds the main loopback listener if it stopped accepting.
+// When iOS reclaims a suspended app's listening socket, Go's Accept keeps
+// retrying ECONNABORTED internally and never returns an error, so the
+// accept loop alone cannot notice; only a probe can.
+func (t *Tunnel) checkListener() {
+	if t.port <= 0 || t.closed.Load() {
+		return
+	}
 	t.mu.Lock()
 	ln := t.listener
 	t.mu.Unlock()
-	if probe, derr := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(t.port)), 500*time.Millisecond); derr != nil {
+	if probeLoopback("tcp4", "127.0.0.1", t.port) {
 		t.rebindListener(ln)
-	} else {
-		_ = probe.Close()
 	}
-	return err
+}
+
+const (
+	watchdogInterval = 5 * time.Second
+	// WireGuard rejects a session 180 s after its handshake (REJECT_AFTER_TIME).
+	staleHandshakeAfter = 180 * time.Second
+	minHealInterval     = 30 * time.Second
+)
+
+type wgCounters struct {
+	handshake time.Time // zero if none yet
+	rx, tx    int64
+}
+
+func (t *Tunnel) readWGCounters() (wgCounters, bool) {
+	ipc, err := t.dev.IpcGet()
+	if err != nil {
+		return wgCounters{}, false
+	}
+	var c wgCounters
+	for _, line := range strings.Split(ipc, "\n") {
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		n, _ := strconv.ParseInt(v, 10, 64)
+		switch k {
+		case "last_handshake_time_sec":
+			if n > 0 {
+				c.handshake = time.Unix(n, 0)
+			}
+		case "rx_bytes":
+			c.rx = n
+		case "tx_bytes":
+			c.tx = n
+		}
+	}
+	return c, true
+}
+
+// wgLooksStuck reports a data path that sends but never receives while the
+// session is unusable: no handshake for longer than WireGuard tolerates (or
+// none at all after the grace period). This is what a UDP socket reclaimed
+// during suspension looks like: wireguard-go's receive loop has exited and
+// only BindUpdate brings it back. An idle tunnel (no new tx) is left alone.
+func wgLooksStuck(prev, cur wgCounters, now, started time.Time) bool {
+	if cur.tx <= prev.tx || cur.rx != prev.rx {
+		return false
+	}
+	if cur.handshake.IsZero() {
+		return now.Sub(started) > 20*time.Second
+	}
+	return now.Sub(cur.handshake) > staleHandshakeAfter
+}
+
+// watchdog keeps the tunnel usable without user action: it re-binds dead
+// loopback listeners and a stuck WireGuard socket. Goroutines are frozen
+// while the app is suspended, so this runs within one interval of resuming.
+func (t *Tunnel) watchdog(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	prev, _ := t.readWGCounters()
+	var lastHeal time.Time
+	for range ticker.C {
+		if t.closed.Load() {
+			return
+		}
+		t.checkListener()
+		if t.healthHook != nil {
+			t.healthHook()
+		}
+		cur, ok := t.readWGCounters()
+		if !ok {
+			continue
+		}
+		now := time.Now()
+		if wgLooksStuck(prev, cur, now, t.started) && now.Sub(lastHeal) > minHealInterval {
+			lastHeal = now
+			t.refreshDynamicEndpoint()
+			if t.dev.BindUpdate() == nil {
+				t.stats.rebinds.Add(1)
+				t.stats.healed.Add(1)
+			}
+		}
+		prev = cur
+	}
 }
 
 func (t *Tunnel) serveClient(c net.Conn) {
@@ -314,7 +434,6 @@ func (t *Tunnel) serveTracked(c net.Conn, fn func(net.Conn)) {
 // serveWebKitClient serves the credential-less listener used only by
 // WKWebView (see capi.go for why it exists).
 func (t *Tunnel) serveWebKitClient(c net.Conn) {
-	t.stats.webConns.Add(1)
 	t.serveTracked(c, func(c net.Conn) { t.serveProxyClient(c, false) })
 }
 
@@ -357,7 +476,10 @@ func (t *Tunnel) serveProxyClient(c net.Conn, requireAuth bool) {
 
 	peek, err := br.Peek(1)
 	if err != nil {
-		return
+		return // includes health-check probes, which reset immediately
+	}
+	if !requireAuth {
+		t.stats.webConns.Add(1)
 	}
 	switch {
 	case peek[0] == 0x05:
@@ -483,6 +605,7 @@ func (t *Tunnel) Status() map[string]any {
 		"relistens": t.stats.relistens.Load(),
 		"redirect":  t.stats.redirConns.Load(),
 		"webkit":    t.stats.webConns.Load(),
+		"healed":    t.stats.healed.Load(),
 	}
 
 	if ipc, err := t.dev.IpcGet(); err == nil {
