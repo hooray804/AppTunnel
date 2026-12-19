@@ -602,6 +602,28 @@ static void SetTunnelState(ATNTunnelState state) {
     ATNTriggerRefreshStatus();
 }
 
+static void StartWGEngineAsync(void);
+
+// Engine start failures (endpoint DNS not reachable yet, transient errors)
+// are retried with exponential backoff, 2 s .. 60 s. Previously a failed
+// start was only retried on a network path change or a long background
+// period, so a launch while briefly offline could leave the app blocked.
+// Only touched on gSerialQueue.
+static unsigned gStartFailures = 0;
+static BOOL gRetryScheduled = NO;
+
+static void ScheduleEngineRetry(void) {
+    if (gRetryScheduled) return;
+    gRetryScheduled = YES;
+    unsigned exp = MIN(gStartFailures, 5u);
+    double delay = MIN(60.0, 2.0 * (double)(1u << exp));
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), gSerialQueue, ^{
+        gRetryScheduled = NO;
+        ATNTunnelState st = ATNCurrentState();
+        if (st == ATNTunnelStateFailed || st == ATNTunnelStateWaitingVault) StartWGEngineAsync();
+    });
+}
+
 static void StartWGEngineAsync(void) {
     dispatch_async(gSerialQueue, ^{
         ATNTunnelState st = ATNCurrentState();
@@ -609,14 +631,30 @@ static void StartWGEngineAsync(void) {
         OSStatus vaultSt = errSecSuccess;
         NSString *conf = VaultReadString(kVaultWGAccount, &vaultSt);
         if (!conf.length) {
+            // Usually errSecInteractionNotAllowed (before first unlock); the
+            // ProtectedDataDidBecomeAvailable observer restarts us then. Keep a
+            // slow retry too in case that notification never arrives.
             SetTunnelState(ATNTunnelStateWaitingVault);
+            if (vaultSt != errSecItemNotFound) {
+                gStartFailures++;
+                ScheduleEngineRetry();
+            }
             return;
         }
         SetTunnelState(ATNTunnelStateStarting);
         int fd = gReservedFD;
         gReservedFD = -1;
+        // On failure the engine keeps the loopback port bound (parked) and
+        // reclaims it on the next attempt, so passing -1 later is fine.
         int port = ATN_StartTunnel((char *)conf.UTF8String, gLocalUser, gLocalPass, fd, gLocalPort);
-        SetTunnelState(port == gLocalPort ? ATNTunnelStateRunning : ATNTunnelStateFailed);
+        if (port == gLocalPort) {
+            gStartFailures = 0;
+            SetTunnelState(ATNTunnelStateRunning);
+        } else {
+            gStartFailures++;
+            SetTunnelState(ATNTunnelStateFailed);
+            ScheduleEngineRetry();
+        }
     });
 }
 
@@ -669,11 +707,20 @@ static void ObserveAppLifecycle(void) {
     mon = nw_path_monitor_create();
     nw_path_monitor_set_queue(mon, gSerialQueue);
     nw_path_monitor_set_update_handler(mon, ^(nw_path_t path) {
-        NSString *sig = [NSString stringWithFormat:@"%d-%d-%d-%d",
+        // Include address families and interface names so Wi-Fi -> Wi-Fi
+        // roams and IPv4/IPv6 changes also refresh the WireGuard UDP socket.
+        NSMutableString *sig = [NSMutableString stringWithFormat:@"%d-%d%d%d-%d%d-%d%d",
             (int)nw_path_get_status(path),
             nw_path_uses_interface_type(path, nw_interface_type_wifi),
             nw_path_uses_interface_type(path, nw_interface_type_cellular),
-            nw_path_uses_interface_type(path, nw_interface_type_wired)];
+            nw_path_uses_interface_type(path, nw_interface_type_wired),
+            nw_path_has_ipv4(path), nw_path_has_ipv6(path),
+            nw_path_is_expensive(path), nw_path_is_constrained(path)];
+        nw_path_enumerate_interfaces(path, ^bool(nw_interface_t iface) {
+            const char *name = nw_interface_get_name(iface);
+            [sig appendFormat:@"/%s", name ?: "?"];
+            return true;
+        });
         if (lastSig && ![sig isEqualToString:lastSig] && nw_path_get_status(path) == nw_path_status_satisfied) {
             ATNRequestRebind(NO);
         }
