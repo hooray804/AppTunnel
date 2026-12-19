@@ -3,11 +3,38 @@ package main
 import (
 	"bufio"
 	"encoding/base64"
+	"errors"
 	"io"
 	"net"
 	"strconv"
 	"strings"
 )
+
+const (
+	maxHTTPHeaderBytes = 16 * 1024
+	maxHTTPHeaderLines = 64
+)
+
+var errHeaderTooLarge = errors.New("http header too large")
+
+// readHeaderLine reads one CRLF/LF-terminated line without letting a client
+// grow the buffer past budget bytes (bufio.Reader.ReadString is unbounded).
+func readHeaderLine(br *bufio.Reader, budget int) (string, error) {
+	var line []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(line)+len(frag) > budget {
+			return "", errHeaderTooLarge
+		}
+		line = append(line, frag...)
+		if err == nil {
+			return string(line), nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return "", err
+		}
+	}
+}
 
 const http407Response = "HTTP/1.1 407 Proxy Authentication Required\r\n" +
 	"Proxy-Authenticate: Basic realm=\"AppTunnel\"\r\n" +
@@ -17,16 +44,16 @@ func (t *Tunnel) handleHTTPConnect(client net.Conn, br *bufio.Reader) {
 	headerLines := make([]string, 0, 8)
 	totalBytes := 0
 	for {
-		line, err := br.ReadString('\n')
+		line, err := readHeaderLine(br, maxHTTPHeaderBytes-totalBytes)
+		if errors.Is(err, errHeaderTooLarge) || (err == nil && len(headerLines) >= maxHTTPHeaderLines) {
+			t.stats.badReq.Add(1)
+			_, _ = io.WriteString(client, "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+			return
+		}
 		if err != nil {
 			return
 		}
 		totalBytes += len(line)
-		if totalBytes > 16*1024 || len(headerLines) >= 64 {
-			t.stats.badReq.Add(1)
-			_, _ = io.WriteString(client, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n")
-			return
-		}
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
 			break
@@ -81,7 +108,11 @@ func (t *Tunnel) handleHTTPConnect(client net.Conn, br *bufio.Reader) {
 	t.stats.httpConns.Add(1)
 	upstream, err := t.dialTunnel(host, port)
 	if err != nil {
-		_, _ = io.WriteString(client, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+		status := "502 Bad Gateway"
+		if isTimeoutErr(err) {
+			status = "504 Gateway Timeout"
+		}
+		_, _ = io.WriteString(client, "HTTP/1.1 "+status+"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 		return
 	}
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {

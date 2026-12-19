@@ -2,11 +2,58 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
+	"strings"
+	"syscall"
 )
+
+// SOCKS5 reply codes (RFC 1928 section 6).
+const (
+	socksRepSuccess         = 0x00
+	socksRepGeneralFailure  = 0x01
+	socksRepNetUnreachable  = 0x03
+	socksRepHostUnreachable = 0x04
+	socksRepConnRefused     = 0x05
+	socksRepCmdUnsupported  = 0x07
+	socksRepAddrUnsupported = 0x08
+)
+
+func socksReply(code byte) []byte {
+	return []byte{0x05, code, 0x00, 0x01, 0, 0, 0, 0, 0, 0}
+}
+
+func isTimeoutErr(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// socksReplyCode maps a dial error to the closest RFC 1928 reply so clients
+// (and Network.framework failover logic) can tell refusal from unreachability.
+// gVisor reports TCP errors as plain strings, hence the text fallback.
+func socksReplyCode(err error) byte {
+	var dnsErr *net.DNSError
+	msg := strings.ToLower(err.Error())
+	switch {
+	case errors.As(err, &dnsErr):
+		return socksRepHostUnreachable
+	case errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(msg, "refused"):
+		return socksRepConnRefused
+	case errors.Is(err, syscall.ENETUNREACH) || strings.Contains(msg, "network is unreachable"):
+		return socksRepNetUnreachable
+	case isTimeoutErr(err) || strings.Contains(msg, "unreachable"):
+		return socksRepHostUnreachable
+	default:
+		return socksRepGeneralFailure
+	}
+}
 
 func (t *Tunnel) handleSOCKS5(client net.Conn, br *bufio.Reader) {
 	var hdr [2]byte
@@ -70,7 +117,7 @@ func (t *Tunnel) handleSOCKS5(client net.Conn, br *bufio.Reader) {
 	}
 	if req[1] != 0x01 {
 		t.stats.badReq.Add(1)
-		_, _ = client.Write([]byte{0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		_, _ = client.Write(socksReply(socksRepCmdUnsupported))
 		return
 	}
 
@@ -90,7 +137,12 @@ func (t *Tunnel) handleSOCKS5(client net.Conn, br *bufio.Reader) {
 		host = netip.AddrFrom16(b).Unmap().String()
 	case 0x03:
 		var dlen [1]byte
-		if _, err := io.ReadFull(br, dlen[:]); err != nil || dlen[0] == 0 {
+		if _, err := io.ReadFull(br, dlen[:]); err != nil {
+			return
+		}
+		if dlen[0] == 0 {
+			t.stats.badReq.Add(1)
+			_, _ = client.Write(socksReply(socksRepGeneralFailure))
 			return
 		}
 		var dbuf [255]byte
@@ -101,7 +153,7 @@ func (t *Tunnel) handleSOCKS5(client net.Conn, br *bufio.Reader) {
 		host = string(domain)
 	default:
 		t.stats.badReq.Add(1)
-		_, _ = client.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		_, _ = client.Write(socksReply(socksRepAddrUnsupported))
 		return
 	}
 
@@ -112,16 +164,17 @@ func (t *Tunnel) handleSOCKS5(client net.Conn, br *bufio.Reader) {
 	port := int(binary.BigEndian.Uint16(portBuf[:]))
 	if port == 0 {
 		t.stats.badReq.Add(1)
+		_, _ = client.Write(socksReply(socksRepGeneralFailure))
 		return
 	}
 
 	t.stats.socksConns.Add(1)
 	upstream, err := t.dialTunnel(host, port)
 	if err != nil {
-		_, _ = client.Write([]byte{0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		_, _ = client.Write(socksReply(socksReplyCode(err)))
 		return
 	}
-	if _, err := client.Write([]byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+	if _, err := client.Write(socksReply(socksRepSuccess)); err != nil {
 		upstream.Close()
 		return
 	}
