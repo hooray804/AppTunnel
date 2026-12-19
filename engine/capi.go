@@ -19,7 +19,29 @@ var (
 	apiMu       sync.Mutex
 	activeTun   *Tunnel
 	lastInitErr string
+	parked      *parkedListener // guarded by apiMu
 )
+
+// takeParkedLocked returns the listener parked by a previous failed start.
+func takeParkedLocked() net.Listener {
+	if parked == nil {
+		return nil
+	}
+	ln := parked.take()
+	parked = nil
+	return ln
+}
+
+// parkLocked holds on to ln after a failed start so the port stays ours.
+func parkLocked(ln net.Listener) {
+	if ln == nil {
+		return
+	}
+	if parked != nil {
+		parked.release()
+	}
+	parked = parkListener(ln)
+}
 
 func marshalCJSON(v any) *C.char {
 	b, err := json.Marshal(v)
@@ -53,6 +75,10 @@ func ATN_StartTunnel(confText, user, pass *C.char, listenerFD C.int, port C.int)
 			return -1
 		}
 		prebound = ln
+		if parked != nil {
+			parked.release()
+			parked = nil
+		}
 	}
 
 	if activeTun != nil {
@@ -61,21 +87,20 @@ func ATN_StartTunnel(confText, user, pass *C.char, listenerFD C.int, port C.int)
 		}
 		return C.int(activeTun.Port())
 	}
+	if prebound == nil {
+		prebound = takeParkedLocked()
+	}
 
 	cfg, err := ParseTunnelConfig(C.GoString(confText))
 	if err != nil {
-		if prebound != nil {
-			_ = prebound.Close()
-		}
+		parkLocked(prebound)
 		lastInitErr = err.Error()
 		return -1
 	}
 
 	tun, err := NewTunnel(cfg, C.GoString(user), C.GoString(pass), prebound, int(port))
 	if err != nil {
-		if prebound != nil {
-			_ = prebound.Close()
-		}
+		parkLocked(prebound)
 		lastInitErr = err.Error()
 		return -1
 	}
