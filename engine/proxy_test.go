@@ -208,7 +208,7 @@ func TestHTTPConnectRejectsOversizedHeaderLine(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		tun.handleHTTPConnect(c1, bufio.NewReaderSize(c1, 4096))
+		tun.handleHTTPConnect(c1, bufio.NewReaderSize(c1, 4096), true)
 		close(done)
 	}()
 
@@ -235,7 +235,7 @@ func TestHTTPConnectRejectsTooManyHeaderLines(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		tun.handleHTTPConnect(c1, bufio.NewReader(c1))
+		tun.handleHTTPConnect(c1, bufio.NewReader(c1), true)
 		close(done)
 	}()
 	go func() {

@@ -40,7 +40,7 @@ const http407Response = "HTTP/1.1 407 Proxy Authentication Required\r\n" +
 	"Proxy-Authenticate: Basic realm=\"AppTunnel\"\r\n" +
 	"Content-Length: 0\r\nConnection: close\r\n\r\n"
 
-func (t *Tunnel) handleHTTPConnect(client net.Conn, br *bufio.Reader) {
+func (t *Tunnel) handleHTTPConnect(client net.Conn, br *bufio.Reader, requireAuth bool) {
 	headerLines := make([]string, 0, 8)
 	totalBytes := 0
 	for {
@@ -71,8 +71,11 @@ func (t *Tunnel) handleHTTPConnect(client net.Conn, br *bufio.Reader) {
 		return
 	}
 
-	authed := false
+	authed := !requireAuth
 	for _, h := range headerLines[1:] {
+		if authed {
+			break
+		}
 		k, v, ok := strings.Cut(h, ":")
 		if !ok || !strings.EqualFold(strings.TrimSpace(k), "Proxy-Authorization") {
 			continue

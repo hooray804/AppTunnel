@@ -106,6 +106,7 @@ func ATN_StartTunnel(confText, user, pass *C.char, listenerFD C.int, port C.int)
 	}
 
 	activeTun = tun
+	runningTun.Store(tun)
 	lastInitErr = ""
 	return C.int(tun.Port())
 }
@@ -115,14 +116,22 @@ func ATN_GetStatus() *C.char {
 	apiMu.Lock()
 	tun, initErr := activeTun, lastInitErr
 	apiMu.Unlock()
+	var st map[string]any
 	if tun == nil {
-		return marshalCJSON(map[string]any{"running": false, "error": initErr})
+		st = map[string]any{"running": false, "error": initErr}
+	} else {
+		st = tun.Status()
 	}
-	return marshalCJSON(tun.Status())
+	st["redirectPending"] = redirTable.size()
+	st["redirectPort4"] = auxPort(auxRedirect4)
+	st["redirectPort6"] = auxPort(auxRedirect6)
+	st["webkitPort"] = auxPort(auxWebKit)
+	return marshalCJSON(st)
 }
 
 //export ATN_Rebind
 func ATN_Rebind() C.int {
+	auxHealthCheck()
 	apiMu.Lock()
 	tun := activeTun
 	apiMu.Unlock()
@@ -156,6 +165,74 @@ func ATN_ResolveDNS(host *C.char) *C.char {
 		}
 	}
 	return marshalCJSON(res)
+}
+
+// ATN_StartAux adopts the launch-lifetime loopback listeners the host
+// reserved in its constructor (pass -1 to skip one): the transparent socket
+// redirect for IPv4 and IPv6, and the credential-less WebKit proxy. WebKit's
+// network process never sends proxy credentials (its SOCKS5 offers only "no
+// auth"; HTTP CONNECT omits Proxy-Authorization), so WKWebView cannot use
+// the authenticated main listener. The host reserves the sockets itself
+// because the Go runtime may not be initialized yet while its constructor
+// runs. Returns 0 if every given socket was adopted.
+//
+//export ATN_StartAux
+func ATN_StartAux(redirectFD4, redirectFD6, webkitFD C.int) C.int {
+	rc := C.int(0)
+	for kind, fd := range []C.int{redirectFD4, redirectFD6, webkitFD} {
+		if fd < 0 {
+			continue
+		}
+		f := os.NewFile(uintptr(fd), "apptunnel-aux")
+		ln, err := net.FileListener(f)
+		_ = f.Close()
+		if err != nil || adoptAux(kind, ln) != nil {
+			rc = -1
+		}
+	}
+	return rc
+}
+
+// ATN_AuxPort returns the port of an aux listener (0 = redirect IPv4,
+// 1 = redirect IPv6, 2 = WebKit), or 0 if it is not running.
+//
+//export ATN_AuxPort
+func ATN_AuxPort(kind C.int) C.int {
+	return C.int(auxPort(int(kind)))
+}
+
+// ATN_RegisterRedirect records that the app socket bound to loopback
+// localPort wants dst (4 or 16 address bytes) : dstPort. Called from the
+// connect() hook right before it connects the socket to the redirect port.
+//
+//export ATN_RegisterRedirect
+func ATN_RegisterRedirect(v6 C.int, localPort C.int, addr unsafe.Pointer, addrLen C.int, dstPort C.int) C.int {
+	if addr == nil || (addrLen != 4 && addrLen != 16) {
+		return -1
+	}
+	if err := registerRedirect(v6 != 0, int(localPort), C.GoBytes(addr, addrLen), int(dstPort)); err != nil {
+		return -1
+	}
+	return 0
+}
+
+// ATN_LookupRedirect writes the original destination of a redirected socket
+// (for getpeername). outAddr must hold 16 bytes; *outLen is set to 4 or 16.
+//
+//export ATN_LookupRedirect
+func ATN_LookupRedirect(v6 C.int, localPort C.int, outAddr unsafe.Pointer, outLen *C.int, outPort *C.int) C.int {
+	if outAddr == nil || outLen == nil || outPort == nil || localPort <= 0 || localPort > 65535 {
+		return -1
+	}
+	dst, ok := redirTable.lookup(redirectKey{v6: v6 != 0, port: uint16(localPort)})
+	if !ok {
+		return -1
+	}
+	b := dst.Addr().AsSlice()
+	copy(unsafe.Slice((*byte)(outAddr), 16), b)
+	*outLen = C.int(len(b))
+	*outPort = C.int(dst.Port())
+	return 0
 }
 
 //export ATN_FreeString

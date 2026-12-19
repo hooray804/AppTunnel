@@ -47,6 +47,8 @@ type tunnelStats struct {
 	rxBytes     atomic.Int64
 	rebinds     atomic.Int64
 	relistens   atomic.Int64
+	redirConns  atomic.Int64
+	webConns    atomic.Int64
 }
 
 type Tunnel struct {
@@ -294,6 +296,57 @@ func (t *Tunnel) Rebind() error {
 }
 
 func (t *Tunnel) serveClient(c net.Conn) {
+	t.serveProxyClient(c, true)
+}
+
+// serveTracked runs fn for an aux-listener connection with the same
+// lifetime tracking as the main accept loop.
+func (t *Tunnel) serveTracked(c net.Conn, fn func(net.Conn)) {
+	if !t.trackConn(c) {
+		resetClose(c)
+		return
+	}
+	defer t.untrackConn(c)
+	defer c.Close()
+	fn(c)
+}
+
+// serveWebKitClient serves the credential-less listener used only by
+// WKWebView (see capi.go for why it exists).
+func (t *Tunnel) serveWebKitClient(c net.Conn) {
+	t.stats.webConns.Add(1)
+	t.serveTracked(c, func(c net.Conn) { t.serveProxyClient(c, false) })
+}
+
+// serveRedirect relays a socket that the host app's connect() was
+// transparently redirected to us from; dst is the address it asked for.
+func (t *Tunnel) serveRedirect(c net.Conn, dst netip.AddrPort) {
+	t.stats.redirConns.Add(1)
+	t.serveTracked(c, func(c net.Conn) {
+		upstream, err := t.dialTunnel(dst.Addr().String(), int(dst.Port()))
+		if err != nil {
+			resetClose(c)
+			return
+		}
+		br := readerPool.Get().(*bufio.Reader)
+		br.Reset(c)
+		defer func() {
+			br.Reset(nil)
+			readerPool.Put(br)
+		}()
+		t.relay(c, br, upstream)
+	})
+}
+
+// resetClose closes c with an RST so the peer fails immediately.
+func resetClose(c net.Conn) {
+	if tc, ok := c.(*net.TCPConn); ok {
+		_ = tc.SetLinger(0)
+	}
+	_ = c.Close()
+}
+
+func (t *Tunnel) serveProxyClient(c net.Conn, requireAuth bool) {
 	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
 	br := readerPool.Get().(*bufio.Reader)
 	br.Reset(c)
@@ -308,9 +361,9 @@ func (t *Tunnel) serveClient(c net.Conn) {
 	}
 	switch {
 	case peek[0] == 0x05:
-		t.handleSOCKS5(c, br)
+		t.handleSOCKS5(c, br, requireAuth)
 	case peek[0] >= 'A' && peek[0] <= 'Z':
-		t.handleHTTPConnect(c, br)
+		t.handleHTTPConnect(c, br, requireAuth)
 	default:
 		t.stats.badReq.Add(1)
 	}
@@ -428,6 +481,8 @@ func (t *Tunnel) Status() map[string]any {
 		"rxBytes":   t.stats.rxBytes.Load(),
 		"rebinds":   t.stats.rebinds.Load(),
 		"relistens": t.stats.relistens.Load(),
+		"redirect":  t.stats.redirConns.Load(),
+		"webkit":    t.stats.webConns.Load(),
 	}
 
 	if ipc, err := t.dev.IpcGet(); err == nil {

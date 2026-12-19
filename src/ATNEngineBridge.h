@@ -12,6 +12,12 @@ int ATN_Rebind(void);
 char *ATN_ResolveDNS(char *host);
 void ATN_FreeString(char *ptr);
 
+// Launch-lifetime loopback listeners (transparent socket redirect, WebKit).
+int ATN_StartAux(int redirectFD4, int redirectFD6, int webkitFD);
+int ATN_AuxPort(int kind);
+int ATN_RegisterRedirect(int v6, int localPort, void *addr, int addrLen, int dstPort);
+int ATN_LookupRedirect(int v6, int localPort, void *outAddr, int *outLen, int *outPort);
+
 #ifdef __cplusplus
 }
 #endif

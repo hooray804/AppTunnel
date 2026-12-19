@@ -55,7 +55,10 @@ func socksReplyCode(err error) byte {
 	}
 }
 
-func (t *Tunnel) handleSOCKS5(client net.Conn, br *bufio.Reader) {
+// handleSOCKS5 serves one SOCKS5 CONNECT. With requireAuth=false (the
+// WebKit-only listener) the "no authentication" method is accepted, because
+// WebKit's network process never sends proxy credentials.
+func (t *Tunnel) handleSOCKS5(client net.Conn, br *bufio.Reader, requireAuth bool) {
 	var hdr [2]byte
 	if _, err := io.ReadFull(br, hdr[:]); err != nil || hdr[0] != 0x05 {
 		t.stats.badReq.Add(1)
@@ -67,14 +70,23 @@ func (t *Tunnel) handleSOCKS5(client net.Conn, br *bufio.Reader) {
 		return
 	}
 
-	hasUserPass := false
+	hasUserPass, hasNoAuth := false, false
 	for _, m := range methods {
-		if m == 0x02 {
+		switch m {
+		case 0x00:
+			hasNoAuth = true
+		case 0x02:
 			hasUserPass = true
-			break
 		}
 	}
-	if !hasUserPass {
+	switch {
+	case !requireAuth && hasNoAuth:
+		if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
+			return
+		}
+		t.handleSOCKS5Request(client, br)
+		return
+	case !hasUserPass:
 		t.stats.authFail.Add(1)
 		_, _ = client.Write([]byte{0x05, 0xFF})
 		return
@@ -109,7 +121,11 @@ func (t *Tunnel) handleSOCKS5(client net.Conn, br *bufio.Reader) {
 	if _, err := client.Write([]byte{0x01, 0x00}); err != nil {
 		return
 	}
+	t.handleSOCKS5Request(client, br)
+}
 
+// handleSOCKS5Request handles the CONNECT request after method negotiation.
+func (t *Tunnel) handleSOCKS5Request(client net.Conn, br *bufio.Reader) {
 	var req [4]byte
 	if _, err := io.ReadFull(br, req[:]); err != nil || req[0] != 0x05 {
 		t.stats.badReq.Add(1)

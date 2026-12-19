@@ -60,7 +60,7 @@ func TestSOCKS5RejectsNoAuth(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		tun.handleSOCKS5(c1, bufio.NewReader(c1))
+		tun.handleSOCKS5(c1, bufio.NewReader(c1), true)
 		close(done)
 	}()
 
@@ -89,7 +89,7 @@ func TestHTTPConnectRejectsMissingAuth(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		tun.handleHTTPConnect(c1, bufio.NewReader(c1))
+		tun.handleHTTPConnect(c1, bufio.NewReader(c1), true)
 		close(done)
 	}()
 
