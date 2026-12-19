@@ -2,8 +2,10 @@
 #import "ATNCore.h"
 #import "ATNSettingsViewController.h"
 
+#import "ATNVolumeSequence.h"
+
 #import <AVFoundation/AVFoundation.h>
-#import <math.h>
+#import <QuartzCore/QuartzCore.h>
 
 static void *kATNVolumeKVOContext = &kATNVolumeKVOContext;
 
@@ -25,16 +27,14 @@ static UIWindow *ATNFindKeyWindow(void) {
     return nil;
 }
 
-@interface ATNTriggerHost : NSObject
+@interface ATNTriggerHost : NSObject {
+    ATNVolumeSequence _sequence;
+}
 @property(nonatomic, strong, nullable) UIButton *floatingPill;
 @property(nonatomic, strong, nullable) UIView *statusDot;
 @property(nonatomic) BOOL volumeObserverInstalled;
-@property(nonatomic) float lastVolume;
-@property(nonatomic) NSInteger sequenceStep;
-@property(nonatomic) CFAbsoluteTime lastStepTime;
-@property(nonatomic) CFAbsoluteTime lastEventTime;
-@property(nonatomic) float lastEventVolume;
-@property(nonatomic) NSInteger lastEventDir;
+@property(nonatomic) float lastNotifiedVolume;
+@property(nonatomic) CFTimeInterval lastKVOEventAt;
 @end
 
 @implementation ATNTriggerHost
@@ -44,17 +44,23 @@ static UIWindow *ATNFindKeyWindow(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         inst = [ATNTriggerHost new];
-        inst.lastVolume = -1.0f;
-        inst.lastEventVolume = -1.0f;
+        inst.lastNotifiedVolume = -1.0f;
+        ATNVolumeSequenceReset(&inst->_sequence);
     });
     return inst;
 }
 
+// Volume button presses reach us through two channels: KVO on
+// AVAudioSession.outputVolume and the system volume notification. Each
+// channel derives the direction from its own previous value, and the
+// sequence matcher collapses duplicates (see ATNVolumeSequence.c). Mixing
+// both channels into one "last volume", as before, let a late notification
+// be replayed as an extra press (one up/down pair could open the settings)
+// or a duplicate reset an attempt in progress.
 - (void)ensureVolumeObserver {
     AVAudioSession *session = AVAudioSession.sharedInstance;
     if (!self.volumeObserverInstalled) {
         self.volumeObserverInstalled = YES;
-        self.lastVolume = session.outputVolume;
         [session addObserver:self
                   forKeyPath:@"outputVolume"
                      options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionOld
@@ -64,89 +70,68 @@ static UIWindow *ATNFindKeyWindow(void) {
         [nc addObserver:self selector:@selector(handleSystemVolumeNotification:) name:@"AVSystemController_SystemVolumeDidChangeNotification" object:nil];
     }
 
-    if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
-        if ([session.category isEqualToString:AVAudioSessionCategorySoloAmbient]) {
-            [session setCategory:AVAudioSessionCategoryAmbient
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    // Buttons only change the media volume (and so outputVolume) while an
+    // audio session is active. Activate only a mixable session: activating
+    // a non-mixable category the app chose would stop other apps' audio.
+    NSString *category = session.category;
+    if ([category isEqualToString:AVAudioSessionCategorySoloAmbient]) {
+        if ([session setCategory:AVAudioSessionCategoryAmbient
                      withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                           error:nil];
+                           error:nil]) {
+            category = AVAudioSessionCategoryAmbient;
         }
-        [session setActive:YES error:nil];
-        self.lastVolume = session.outputVolume;
     }
+    BOOL mixable = [category isEqualToString:AVAudioSessionCategoryAmbient] ||
+                   (session.categoryOptions & AVAudioSessionCategoryOptionMixWithOthers);
+    if (mixable) [session setActive:YES error:nil];
 }
 
 - (void)resetSequence {
-    self.sequenceStep = 0;
-    self.lastStepTime = 0;
+    ATNVolumeSequenceReset(&_sequence);
 }
 
-- (void)processVolume:(float)vol explicitChange:(BOOL)explicitChange {
+- (void)feedVolumeDirection:(int)dir at:(CFTimeInterval)t {
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
-        self.lastVolume = vol;
         [self resetSequence];
         return;
     }
-
-    float prev = self.lastVolume;
-    self.lastVolume = vol;
-    if (prev < 0.0f) return;
-
-    NSInteger dir = 0;
-    float delta = vol - prev;
-    if (delta > 0.001f) {
-        dir = 1;
-    } else if (delta < -0.001f) {
-        dir = -1;
-    } else if (explicitChange) {
-        if (vol >= 0.999f) {
-            dir = 1;
-        } else if (vol <= 0.001f) {
-            dir = -1;
-        }
+    if (ATNVolumeSequenceFeed(&_sequence, dir, t)) {
+        UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        [haptic impactOccurred];
+        ATNPresentSettings();
     }
-    if (dir == 0) return;
+}
 
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (self.lastEventTime > 0 && (now - self.lastEventTime) < 0.12 &&
-        self.lastEventDir == dir && fabsf(vol - self.lastEventVolume) < 0.001f) {
-        return;
-    }
-    self.lastEventTime = now;
-    self.lastEventVolume = vol;
-    self.lastEventDir = dir;
-
-    if (self.lastStepTime > 0 && (now - self.lastStepTime) > 1.5) {
-        self.sequenceStep = 0;
-    }
-
-    static const NSInteger kTargetSeq[4] = {1, -1, 1, -1};
-    if (dir == kTargetSeq[self.sequenceStep]) {
-        self.sequenceStep++;
-        self.lastStepTime = now;
-        if (self.sequenceStep == 4) {
-            [self resetSequence];
-            UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-            [haptic impactOccurred];
-            ATNPresentSettings();
-        }
-    } else if (dir == 1) {
-        self.sequenceStep = 1;
-        self.lastStepTime = now;
-    } else {
-        [self resetSequence];
-    }
+static int ATNVolumeDirection(float from, float to) {
+    float delta = to - from;
+    if (delta > 0.001f) return 1;
+    if (delta < -0.001f) return -1;
+    return 0;
 }
 
 - (void)handleSystemVolumeNotification:(NSNotification *)note {
     NSDictionary *info = note.userInfo;
     if (![info isKindOfClass:NSDictionary.class]) return;
     NSString *reason = info[@"Reason"] ?: info[@"AVSystemController_AudioVolumeChangeReasonNotificationParameter"];
-    if (reason && ![reason isEqualToString:@"ExplicitVolumeChange"]) return;
+    if ([reason isKindOfClass:NSString.class] && ![reason isEqualToString:@"ExplicitVolumeChange"]) return;
     NSNumber *volNum = info[@"Volume"] ?: info[@"AVSystemController_AudioVolumeNotificationParameter"];
     if (![volNum isKindOfClass:NSNumber.class]) return;
     float vol = volNum.floatValue;
+    CFTimeInterval t = CACurrentMediaTime();
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self processVolume:vol explicitChange:YES];
+        float prev = self.lastNotifiedVolume;
+        self.lastNotifiedVolume = vol;
+        int dir = prev >= 0.0f ? ATNVolumeDirection(prev, vol) : 0;
+        BOOL atBound = dir == 0 && (vol >= 0.999f || vol <= 0.001f);
+        // KVO cannot see a press at the top or bottom of the range (the
+        // volume does not change); only the notification reports it.
+        if (atBound) dir = vol >= 0.999f ? 1 : -1;
+        // While KVO is delivering, it already covers every in-range press;
+        // using the notification too would only add late duplicates.
+        BOOL kvoAlive = self.lastKVOEventAt > 0 && t - self.lastKVOEventAt < 5.0;
+        if (kvoAlive && !atBound) return;
+        [self feedVolumeDirection:dir at:t];
     });
 }
 
@@ -159,10 +144,14 @@ static UIWindow *ATNFindKeyWindow(void) {
         return;
     }
     NSNumber *newVal = change[NSKeyValueChangeNewKey];
-    if (![newVal isKindOfClass:NSNumber.class]) return;
-    float vol = newVal.floatValue;
+    NSNumber *oldVal = change[NSKeyValueChangeOldKey];
+    if (![newVal isKindOfClass:NSNumber.class] || ![oldVal isKindOfClass:NSNumber.class]) return;
+    int dir = ATNVolumeDirection(oldVal.floatValue, newVal.floatValue);
+    if (dir == 0) return;
+    CFTimeInterval t = CACurrentMediaTime(); // KVO may fire on any thread
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self processVolume:vol explicitChange:NO];
+        self.lastKVOEventAt = t;
+        [self feedVolumeDirection:dir at:t];
     });
 }
 
