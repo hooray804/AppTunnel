@@ -41,8 +41,29 @@ typedef struct {
 
 // Must be called once before the hooks are installed. Ports of 0 disable
 // redirection for that address family (strict mode then blocks it).
-void ATNSocketPolicyInit(const ATNSocketRealFns *real, const ATNSocketEngineFns *engine,
+//
+// `system` must be libSystem's own implementations. Each hook forwards to
+// its "next" function, which starts as the system one and may be switched to
+// another tweak's hook of the same symbol (ATNSocketPolicySetNext), so both
+// keep working. A hook re-entered on the same thread (the other tweak calling
+// its "original" through a slot that leads back here) goes straight to the
+// system function, so hook chains can never loop.
+void ATNSocketPolicyInit(const ATNSocketRealFns *system, const ATNSocketEngineFns *engine,
                          int redirectPort4, int redirectPort6, bool strict, bool bypassLAN);
+
+typedef enum {
+    ATNSocketFnConnect = 0,
+    ATNSocketFnSendto,
+    ATNSocketFnSendmsg,
+    ATNSocketFnGetpeername,
+    ATNSocketFnConnectx,
+    ATNSocketFnCount
+} ATNSocketFn;
+
+// Chains to another hook of fn. Only the first foreign hook is adopted;
+// returns true if fn now forwards to `hook`.
+bool ATNSocketPolicySetNext(ATNSocketFn fn, void *hook);
+void *ATNSocketPolicySystemFn(ATNSocketFn fn);
 void ATNSocketPolicySetTunnelRunning(bool running);
 
 typedef struct {

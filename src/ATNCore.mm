@@ -896,7 +896,11 @@ static void ObserveAppLifecycle(void) {
         (void)n;
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
         dispatch_async(gSerialQueue, ^{
-            BOOL shouldRebind = bgAt > 0 && (now - bgAt) > 15.0;
+            // iOS may reclaim a suspended app's sockets within seconds of it
+            // leaving the foreground; the old 15 s threshold missed short trips
+            // (app switcher, lock screen) and left the tunnel dead. Rebinding
+            // is cheap, and the engine watchdog covers anything this misses.
+            BOOL shouldRebind = bgAt > 0 && (now - bgAt) > 1.0;
             bgAt = 0;
             if (shouldRebind) ATNRequestRebind(NO);
         });
@@ -1033,6 +1037,8 @@ NSString *ATNBuildDiagnosticsReport(NSDictionary<NSString *, NSString *> *extraC
         [lines addObject:[NSString stringWithFormat:@"Proxy: active %@ total %@ failed %@ dnsErr %@ | socks %@ http %@ | redirect %@ webkit %@",
             st[@"active"] ?: @0, st[@"total"] ?: @0, st[@"failed"] ?: @0, st[@"dnsErrors"] ?: @0,
             st[@"socks"] ?: @0, st[@"http"] ?: @0, st[@"redirect"] ?: @0, st[@"webkit"] ?: @0]];
+        [lines addObject:[NSString stringWithFormat:@"Watchdog: healed %@ | relistens %@ | rebinds %@",
+            st[@"healed"] ?: @0, st[@"relistens"] ?: @0, st[@"rebinds"] ?: @0]];
     }
 
     NSDictionary *c = ATNHookCounters();
@@ -1040,10 +1046,10 @@ NSString *ATNBuildDiagnosticsReport(NSDictionary<NSString *, NSString *> *extraC
         c[@"configs"], c[@"sessions"], c[@"webviews"], c[@"blocked"], c[@"rebinds"]]];
     NSDictionary *sk = c[@"socket"];
     if (gSafeMode) [lines addObject:@"SafeMode: yes (previous launches crashed; optional integrations off)"];
-    [lines addObject:[NSString stringWithFormat:@"Extended: %@ | NWContext %@ | WebKit port %@ | sockets %@ (images %@, slots %@) redirected %@ tcpBlocked %@ udpBlocked %@",
+    [lines addObject:[NSString stringWithFormat:@"Extended: %@ | NWContext %@ | WebKit port %@ | sockets %@ (images %@, slots %@, chained %@) redirected %@ tcpBlocked %@ udpBlocked %@",
         ATNSettingExtendedRouting() ? @"on" : @"off", [c[@"privacyContext"] boolValue] ? @"yes" : @"no",
         c[@"webkitPort"], [sk[@"installed"] boolValue] ? @"hooked" : @"off", sk[@"images"], sk[@"slots"],
-        sk[@"redirected"], sk[@"tcpBlocked"], sk[@"udpBlocked"]]];
+        sk[@"foreignHooks"], sk[@"redirected"], sk[@"tcpBlocked"], sk[@"udpBlocked"]]];
 
     for (NSString *k in [extraChecks.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
         [lines addObject:[NSString stringWithFormat:@"Check.%@: %@", k, extraChecks[k]]];

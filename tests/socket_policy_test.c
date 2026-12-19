@@ -123,6 +123,22 @@ static int echoRoundTrip(int fd) {
     return read(fd, buf, sizeof(buf)) == 4 && memcmp(buf, "ping", 4) == 0;
 }
 
+// A foreign tweak's hook of connect/sendto that calls its "original" through
+// a slot that leads back into our hook (the YouTube Music + YTMACE crash).
+static int foreignConnectCalls = 0;
+static int foreignConnect(int fd, const struct sockaddr *addr, socklen_t len) {
+    foreignConnectCalls++;
+    if (foreignConnectCalls > 50) abort(); // would be the infinite recursion
+    return ATNHook_connect(fd, addr, len);
+}
+static int foreignSendtoCalls = 0;
+static ssize_t foreignSendto(int fd, const void *buf, size_t n, int flags, const struct sockaddr *a, socklen_t l) {
+    foreignSendtoCalls++;
+    if (foreignSendtoCalls > 50) abort();
+    return ATNHook_sendto(fd, buf, n, flags, a, l);
+}
+static int otherHook(int fd, const struct sockaddr *addr, socklen_t len) { return connect(fd, addr, len); }
+
 static ATNSocketRealFns realFns;
 static ATNSocketEngineFns engineFns = {stubRegister, stubLookup};
 
@@ -320,6 +336,42 @@ int main(void) {
               "TCP sendto must not be blocked as UDP");
         close(fd);
     }
+
+    // 9. Chaining to another tweak's hook that loops back into ours must run
+    //    each hook once and still redirect (no recursion, no stack overflow).
+    init(p4, p6, false, true, true);
+    {
+        CHECK(ATNSocketPolicySetNext(ATNSocketFnConnect, (void *)foreignConnect), "adopting a foreign hook failed");
+        CHECK(!ATNSocketPolicySetNext(ATNSocketFnConnect, (void *)otherHook), "only the first foreign hook is adopted");
+        CHECK(ATNSocketPolicySetNext(ATNSocketFnSendto, (void *)foreignSendto), "adopting a foreign sendto hook failed");
+
+        int before = registrations;
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in dst = v4("203.0.113.5", 443);
+        int rc = ATNHook_connect(fd, (struct sockaddr *)&dst, sizeof(dst));
+        CHECK(rc == 0, "chained connect failed: %s", strerror(errno));
+        CHECK(foreignConnectCalls == 1, "foreign hook ran %d times, want 1", foreignConnectCalls);
+        CHECK(registrations == before + 1, "chained connect must register exactly once");
+        CHECK(echoRoundTrip(fd), "no data through chained redirected socket");
+        close(fd);
+
+        // Entering through the foreign hook first (it owns the app's slot).
+        foreignConnectCalls = 0;
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        rc = foreignConnect(fd, (struct sockaddr *)&dst, sizeof(dst));
+        CHECK(rc == 0 && foreignConnectCalls == 2, "entry via foreign hook failed (rc=%d calls=%d)", rc, foreignConnectCalls);
+        close(fd);
+
+        int u = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in mcast = v4("239.255.255.250", 1900); // SSDP
+        ssize_t n = ATNHook_sendto(u, "M-SEARCH", 8, 0, (struct sockaddr *)&mcast, sizeof(mcast));
+        CHECK(foreignSendtoCalls == 1, "foreign sendto hook ran %d times, want 1", foreignSendtoCalls);
+        (void)n;
+        close(u);
+    }
+    // Re-init resets the chain to the system functions.
+    init(p4, p6, false, true, true);
+    CHECK(ATNSocketPolicySetNext(ATNSocketFnConnect, (void *)otherHook), "re-init must reset the chain");
 
     ATNSocketCounters c = ATNSocketPolicyCounters();
     printf("redirected=%llu tcpBlocked=%llu udpBlocked=%llu\n", (unsigned long long)c.redirected,

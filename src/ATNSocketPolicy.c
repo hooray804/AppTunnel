@@ -6,7 +6,9 @@
 #include <stdatomic.h>
 #include <string.h>
 
-static ATNSocketRealFns gReal;
+static ATNSocketRealFns gReal;      // libSystem implementations
+static void *_Atomic gNext[ATNSocketFnCount]; // what each hook forwards to
+static _Thread_local int gHookDepth;
 static ATNSocketEngineFns gEngine;
 static atomic_bool gReady;
 static atomic_bool gStrict;
@@ -19,9 +21,33 @@ static _Atomic uint64_t gRedirected;
 static _Atomic uint64_t gTCPBlocked;
 static _Atomic uint64_t gUDPBlocked;
 
+void *ATNSocketPolicySystemFn(ATNSocketFn fn) {
+    switch (fn) {
+        case ATNSocketFnConnect: return (void *)gReal.connect;
+        case ATNSocketFnSendto: return (void *)gReal.sendto;
+        case ATNSocketFnSendmsg: return (void *)gReal.sendmsg;
+        case ATNSocketFnGetpeername: return (void *)gReal.getpeername;
+#ifdef __APPLE__
+        case ATNSocketFnConnectx: return (void *)gReal.connectx;
+#endif
+        default: return NULL;
+    }
+}
+
+bool ATNSocketPolicySetNext(ATNSocketFn fn, void *hook) {
+    if (fn < 0 || fn >= ATNSocketFnCount || !hook) return false;
+    void *expected = ATNSocketPolicySystemFn(fn);
+    if (!expected) return false;
+    if (atomic_load(&gNext[fn]) == hook) return true;
+    return atomic_compare_exchange_strong(&gNext[fn], &expected, hook);
+}
+
 void ATNSocketPolicyInit(const ATNSocketRealFns *real, const ATNSocketEngineFns *engine,
                          int redirectPort4, int redirectPort6, bool strict, bool bypassLAN) {
     gReal = *real;
+    for (int i = 0; i < ATNSocketFnCount; i++) {
+        atomic_store(&gNext[i], ATNSocketPolicySystemFn((ATNSocketFn)i));
+    }
     gEngine = *engine;
     atomic_store(&gPort4, redirectPort4);
     atomic_store(&gPort6, redirectPort6);
@@ -211,22 +237,38 @@ static ATNDecision DecideConnect(int fd, const struct sockaddr *sa, socklen_t le
 
 // ---- Hooks ----
 
+typedef int (*ATNConnectFn)(int, const struct sockaddr *, socklen_t);
+typedef ssize_t (*ATNSendtoFn)(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
+typedef ssize_t (*ATNSendmsgFn)(int, const struct msghdr *, int);
+typedef int (*ATNGetpeernameFn)(int, struct sockaddr *, socklen_t *);
+
+#define ATN_NEXT(fn, type) ((type)atomic_load(&gNext[fn]))
+
 int ATNHook_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (gHookDepth > 0) return gReal.connect(fd, addr, len);
+    gHookDepth++;
     int savedErrno = errno;
     struct sockaddr_storage redir;
     socklen_t redirLen = 0;
+    ATNConnectFn next = ATN_NEXT(ATNSocketFnConnect, ATNConnectFn);
+    int rc;
     switch (DecideConnect(fd, addr, len, true, &redir, &redirLen)) {
         case ATNBlock:
             errno = ENETUNREACH;
-            return -1;
+            rc = -1;
+            break;
         case ATNRedirect:
             errno = savedErrno;
-            return gReal.connect(fd, (const struct sockaddr *)&redir, redirLen);
+            rc = next(fd, (const struct sockaddr *)&redir, redirLen);
+            break;
         case ATNPass:
         default:
             errno = savedErrno;
-            return gReal.connect(fd, addr, len);
+            rc = next(fd, addr, len);
+            break;
     }
+    gHookDepth--;
+    return rc;
 }
 
 // Unconnected UDP sends carry their destination per call. The socket type is
@@ -245,23 +287,42 @@ static bool ShouldBlockDatagram(int fd, const struct sockaddr *addr, socklen_t l
 
 ssize_t ATNHook_sendto(int fd, const void *buf, size_t n, int flags,
                        const struct sockaddr *addr, socklen_t len) {
+    if (gHookDepth > 0) return gReal.sendto(fd, buf, n, flags, addr, len);
     if (ShouldBlockDatagram(fd, addr, len)) {
         errno = EHOSTUNREACH;
         return -1;
     }
-    return gReal.sendto(fd, buf, n, flags, addr, len);
+    gHookDepth++;
+    ssize_t rc = ATN_NEXT(ATNSocketFnSendto, ATNSendtoFn)(fd, buf, n, flags, addr, len);
+    gHookDepth--;
+    return rc;
 }
 
 ssize_t ATNHook_sendmsg(int fd, const struct msghdr *msg, int flags) {
+    if (gHookDepth > 0) return gReal.sendmsg(fd, msg, flags);
     if (msg && ShouldBlockDatagram(fd, (const struct sockaddr *)msg->msg_name, msg->msg_namelen)) {
         errno = EHOSTUNREACH;
         return -1;
     }
-    return gReal.sendmsg(fd, msg, flags);
+    gHookDepth++;
+    ssize_t rc = ATN_NEXT(ATNSocketFnSendmsg, ATNSendmsgFn)(fd, msg, flags);
+    gHookDepth--;
+    return rc;
 }
 
+static int RewritePeer(int fd, struct sockaddr *addr, socklen_t *len, int rc);
+
 int ATNHook_getpeername(int fd, struct sockaddr *addr, socklen_t *len) {
-    int rc = gReal.getpeername(fd, addr, len);
+    if (gHookDepth > 0) return gReal.getpeername(fd, addr, len);
+    gHookDepth++;
+    int rc = ATN_NEXT(ATNSocketFnGetpeername, ATNGetpeernameFn)(fd, addr, len);
+    rc = RewritePeer(fd, addr, len, rc);
+    gHookDepth--;
+    return rc;
+}
+
+// Reports the destination the app asked for instead of the redirect port.
+static int RewritePeer(int fd, struct sockaddr *addr, socklen_t *len, int rc) {
     if (rc != 0 || !addr || !len || !atomic_load(&gReady) || !gEngine.lookupRedirect) return rc;
 
     int family = addr->sa_family;
@@ -323,29 +384,40 @@ int ATNHook_getpeername(int fd, struct sockaddr *addr, socklen_t *len) {
 }
 
 #ifdef __APPLE__
+typedef int (*ATNConnectxFn)(int, const sa_endpoints_t *, sae_associd_t, unsigned int,
+                             const struct iovec *, unsigned int, size_t *, sae_connid_t *);
+
 int ATNHook_connectx(int fd, const sa_endpoints_t *eps, sae_associd_t aid, unsigned int flags,
                      const struct iovec *iov, unsigned int iovcnt, size_t *len, sae_connid_t *cid) {
-    if (!eps) return gReal.connectx(fd, eps, aid, flags, iov, iovcnt, len, cid);
+    if (gHookDepth > 0 || !eps) return gReal.connectx(fd, eps, aid, flags, iov, iovcnt, len, cid);
+    gHookDepth++;
+    ATNConnectxFn next = ATN_NEXT(ATNSocketFnConnectx, ATNConnectxFn);
     int savedErrno = errno;
     struct sockaddr_storage redir;
     socklen_t redirLen = 0;
     bool allowPrepare = eps->sae_srcaddr == NULL;
+    int rc;
     switch (DecideConnect(fd, eps->sae_dstaddr, eps->sae_dstaddrlen, allowPrepare, &redir, &redirLen)) {
         case ATNBlock:
             errno = ENETUNREACH;
-            return -1;
+            rc = -1;
+            break;
         case ATNRedirect: {
             sa_endpoints_t copy = *eps;
             copy.sae_srcif = 0; // an interface binding cannot reach loopback
             copy.sae_dstaddr = (const struct sockaddr *)&redir;
             copy.sae_dstaddrlen = redirLen;
             errno = savedErrno;
-            return gReal.connectx(fd, &copy, aid, flags, iov, iovcnt, len, cid);
+            rc = next(fd, &copy, aid, flags, iov, iovcnt, len, cid);
+            break;
         }
         case ATNPass:
         default:
             errno = savedErrno;
-            return gReal.connectx(fd, eps, aid, flags, iov, iovcnt, len, cid);
+            rc = next(fd, eps, aid, flags, iov, iovcnt, len, cid);
+            break;
     }
+    gHookDepth--;
+    return rc;
 }
 #endif

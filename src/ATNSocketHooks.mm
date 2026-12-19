@@ -21,6 +21,7 @@
 typedef struct {
     const char *name; // Mach-O symbol name, leading underscore included
     void *replacement;
+    ATNSocketFn fn;
 } ATNRebinding;
 
 static ATNRebinding gRebindings[8];
@@ -29,6 +30,7 @@ static const struct mach_header *gSelfHeader = NULL;
 static atomic_bool gInstalled;
 static atomic_uint gImagesPatched;
 static atomic_uint gSlotsPatched;
+static atomic_uint gForeignHooks;
 
 #ifndef MH_DYLIB_IN_CACHE
 #define MH_DYLIB_IN_CACHE 0x80000000
@@ -38,8 +40,101 @@ static bool HasPrefix(const char *s, const char *prefix) {
     return strncmp(s, prefix, strlen(prefix)) == 0;
 }
 
+static bool HasSuffix(const char *s, const char *suffix) {
+    size_t n = strlen(s), m = strlen(suffix);
+    return n >= m && strcmp(s + n - m, suffix) == 0;
+}
+
+static bool IsSystemImage(const struct mach_header *mh, const char *path) {
+    if (mh && (mh->flags & MH_DYLIB_IN_CACHE)) return true;
+    return path && (HasPrefix(path, "/usr/lib/") || HasPrefix(path, "/System/") ||
+                    HasPrefix(path, "/private/preboot/"));
+}
+
+// True if p is code inside a system library (not an app or tweak image).
+static bool IsSystemAddress(const void *p) {
+    Dl_info info;
+    if (!p || !dladdr(p, &info)) return false;
+    return IsSystemImage((const struct mach_header *)info.dli_fbase, info.dli_fname);
+}
+
+// Looks an exported symbol up in a loaded image's own symbol table, without
+// dyld. dlsym may hand back another tweak's interposed replacement; the
+// image's nlist entries always describe its own code.
+static void *LookupSymbolInImage(const char *imageSuffix, const char *symbol) {
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name || !HasSuffix(name, imageSuffix)) continue;
+        const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!h || h->magic != MH_MAGIC_64) return NULL;
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        const struct segment_command_64 *linkedit = NULL;
+        const struct symtab_command *symtabCmd = NULL;
+        uintptr_t cursor = (uintptr_t)(h + 1);
+        for (uint32_t c = 0; c < h->ncmds; c++) {
+            const struct load_command *lc = (const struct load_command *)cursor;
+            if (lc->cmd == LC_SEGMENT_64 &&
+                strcmp(((const struct segment_command_64 *)lc)->segname, SEG_LINKEDIT) == 0) {
+                linkedit = (const struct segment_command_64 *)lc;
+            } else if (lc->cmd == LC_SYMTAB) {
+                symtabCmd = (const struct symtab_command *)lc;
+            }
+            cursor += lc->cmdsize;
+        }
+        if (!linkedit || !symtabCmd) return NULL;
+        uintptr_t base = (uintptr_t)slide + linkedit->vmaddr - linkedit->fileoff;
+        const struct nlist_64 *syms = (const struct nlist_64 *)(base + symtabCmd->symoff);
+        const char *strs = (const char *)(base + symtabCmd->stroff);
+        for (uint32_t s = 0; s < symtabCmd->nsyms; s++) {
+            const struct nlist_64 *n = &syms[s];
+            if ((n->n_type & N_TYPE) != N_SECT || !(n->n_type & N_EXT) || n->n_value == 0) continue;
+            uint32_t strx = n->n_un.n_strx;
+            if (strx == 0 || strx >= symtabCmd->strsize) continue;
+            if (strcmp(strs + strx, symbol) == 0) return (void *)(n->n_value + (uintptr_t)slide);
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
+// libSystem's own implementation of a socket call, or NULL. Using whatever
+// dlsym returns is not enough: with another tweak interposing the symbol,
+// that is the tweak's hook, and forwarding to it from our hook (while the
+// tweak forwards back to us) recursed until the stack overflowed.
+static void *SystemFunction(const char *name) {
+    void *p = dlsym(RTLD_DEFAULT, name);
+    if (IsSystemAddress(p)) return p;
+    void *kernel = dlopen("/usr/lib/system/libsystem_kernel.dylib", RTLD_LAZY | RTLD_NOLOAD);
+    if (kernel) {
+        p = dlsym(kernel, name);
+        if (IsSystemAddress(p)) return p;
+    }
+    char symbol[64];
+    snprintf(symbol, sizeof(symbol), "_%s", name);
+    p = LookupSymbolInImage("/libsystem_kernel.dylib", symbol);
+    return IsSystemAddress(p) ? p : NULL;
+}
+
+// Images that interpose symbols call their "originals" through their own
+// GOT on purpose; never touch them.
+static bool HasInterposeSection(const struct mach_header_64 *h) {
+    uintptr_t cursor = (uintptr_t)(h + 1);
+    for (uint32_t i = 0; i < h->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cursor;
+        cursor += lc->cmdsize;
+        if (lc->cmd != LC_SEGMENT_64) continue;
+        const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+        const struct section_64 *sects = (const struct section_64 *)(seg + 1);
+        for (uint32_t s = 0; s < seg->nsects; s++) {
+            if (strncmp(sects[s].sectname, "__interpose", sizeof(sects[s].sectname)) == 0) return true;
+        }
+    }
+    return false;
+}
+
 static bool ShouldPatchImage(const struct mach_header *mh) {
     if (!mh || mh == gSelfHeader || mh->magic != MH_MAGIC_64) return false;
+    if (HasInterposeSection((const struct mach_header_64 *)mh)) return false;
     if (mh->flags & MH_DYLIB_IN_CACHE) return false;
     // arm64e images hold signed pointers in their GOT; an unsigned write
     // would crash on first use. Third-party apps are arm64.
@@ -56,14 +151,27 @@ static bool ShouldPatchImage(const struct mach_header *mh) {
     return true;
 }
 
-static void *ReplacementFor(const char *symbol) {
+static const ATNRebinding *RebindingFor(const char *symbol) {
     for (size_t i = 0; i < gRebindingCount; i++) {
-        if (strcmp(symbol, gRebindings[i].name) == 0) return gRebindings[i].replacement;
+        if (strcmp(symbol, gRebindings[i].name) == 0) return &gRebindings[i];
     }
     return NULL;
 }
 
-static void PatchSection(const struct section_64 *sect, bool readOnlySegment, intptr_t slide,
+// A slot that already points into a different, non-system image holds
+// another tweak's hook. Chain to it instead of discarding it; the policy's
+// re-entrancy guard keeps the chain finite whichever way the calls go.
+// A value inside the slot's own image is an unbound lazy stub, not a hook.
+static void AdoptForeignHook(const ATNRebinding *rb, void *value, const struct mach_header *slotImage) {
+    if (!value || value == rb->replacement || value == ATNSocketPolicySystemFn(rb->fn)) return;
+    Dl_info info;
+    if (!dladdr(value, &info) || !info.dli_fbase) return;
+    const struct mach_header *owner = (const struct mach_header *)info.dli_fbase;
+    if (owner == slotImage || owner == gSelfHeader || IsSystemImage(owner, info.dli_fname)) return;
+    if (ATNSocketPolicySetNext(rb->fn, value)) atomic_fetch_add(&gForeignHooks, 1);
+}
+
+static void PatchSection(const struct mach_header *image, const struct section_64 *sect, bool readOnlySegment, intptr_t slide,
                          const struct nlist_64 *symtab, uint32_t nsyms, const char *strtab,
                          uint32_t strsize, const uint32_t *indirect, uint32_t nindirect) {
     uint32_t type = sect->flags & SECTION_TYPE;
@@ -83,10 +191,11 @@ static void PatchSection(const struct section_64 *sect, bool readOnlySegment, in
         if (si >= nsyms) continue;
         uint32_t strx = symtab[si].n_un.n_strx;
         if (strx == 0 || strx >= strsize) continue;
-        void *replacement = ReplacementFor(strtab + strx);
-        if (replacement && slots[i] != replacement) {
+        const ATNRebinding *rb = RebindingFor(strtab + strx);
+        if (rb && slots[i] != rb->replacement) {
+            AdoptForeignHook(rb, slots[i], image);
             matches[nmatch] = i;
-            targets[nmatch] = replacement;
+            targets[nmatch] = rb->replacement;
             nmatch++;
         }
     }
@@ -145,12 +254,19 @@ static void PatchImage(const struct mach_header *mh, intptr_t slide) {
         if (!isData && !isConst) continue;
         const struct section_64 *sects = (const struct section_64 *)(seg + 1);
         for (uint32_t s = 0; s < seg->nsects; s++) {
-            PatchSection(&sects[s], isConst, slide, symtab, symtabCmd->nsyms, strtab, symtabCmd->strsize,
+            PatchSection(mh, &sects[s], isConst, slide, symtab, symtabCmd->nsyms, strtab, symtabCmd->strsize,
                          indirect, dysymtabCmd->nindirectsyms);
         }
     }
     patchedAny = atomic_load(&gSlotsPatched) != before;
     if (patchedAny) atomic_fetch_add(&gImagesPatched, 1);
+}
+
+static void AddRebinding(const char *name, void *replacement, ATNSocketFn fn) {
+    gRebindings[gRebindingCount].name = name;
+    gRebindings[gRebindingCount].replacement = replacement;
+    gRebindings[gRebindingCount].fn = fn;
+    gRebindingCount++;
 }
 
 static void OnImageAdded(const struct mach_header *mh, intptr_t slide) {
@@ -162,14 +278,15 @@ void ATNSocketHooksInstall(int redirectPort4, int redirectPort6, BOOL strict, BO
     dispatch_once(&once, ^{
         ATNSocketRealFns real;
         memset(&real, 0, sizeof(real));
-        real.connect = (int (*)(int, const struct sockaddr *, socklen_t))dlsym(RTLD_DEFAULT, "connect");
+        real.connect = (int (*)(int, const struct sockaddr *, socklen_t))SystemFunction("connect");
         real.sendto = (ssize_t (*)(int, const void *, size_t, int, const struct sockaddr *, socklen_t))
-            dlsym(RTLD_DEFAULT, "sendto");
-        real.sendmsg = (ssize_t (*)(int, const struct msghdr *, int))dlsym(RTLD_DEFAULT, "sendmsg");
-        real.getpeername = (int (*)(int, struct sockaddr *, socklen_t *))dlsym(RTLD_DEFAULT, "getpeername");
+            SystemFunction("sendto");
+        real.sendmsg = (ssize_t (*)(int, const struct msghdr *, int))SystemFunction("sendmsg");
+        real.getpeername = (int (*)(int, struct sockaddr *, socklen_t *))SystemFunction("getpeername");
         real.connectx = (int (*)(int, const sa_endpoints_t *, sae_associd_t, unsigned int,
                                  const struct iovec *, unsigned int, size_t *, sae_connid_t *))
-            dlsym(RTLD_DEFAULT, "connectx");
+            SystemFunction("connectx");
+        // Without verified libSystem targets the hooks could loop; stay off.
         if (!real.connect || !real.sendto || !real.sendmsg || !real.getpeername) return;
 
         ATNSocketEngineFns engine = {ATN_RegisterRedirect, ATN_LookupRedirect};
@@ -180,13 +297,11 @@ void ATNSocketHooksInstall(int redirectPort4, int redirectPort6, BOOL strict, BO
         gSelfHeader = (const struct mach_header *)self.dli_fbase;
 
         gRebindingCount = 0;
-        gRebindings[gRebindingCount++] = (ATNRebinding){"_connect", (void *)ATNHook_connect};
-        gRebindings[gRebindingCount++] = (ATNRebinding){"_sendto", (void *)ATNHook_sendto};
-        gRebindings[gRebindingCount++] = (ATNRebinding){"_sendmsg", (void *)ATNHook_sendmsg};
-        gRebindings[gRebindingCount++] = (ATNRebinding){"_getpeername", (void *)ATNHook_getpeername};
-        if (real.connectx) {
-            gRebindings[gRebindingCount++] = (ATNRebinding){"_connectx", (void *)ATNHook_connectx};
-        }
+        AddRebinding("_connect", (void *)ATNHook_connect, ATNSocketFnConnect);
+        AddRebinding("_sendto", (void *)ATNHook_sendto, ATNSocketFnSendto);
+        AddRebinding("_sendmsg", (void *)ATNHook_sendmsg, ATNSocketFnSendmsg);
+        AddRebinding("_getpeername", (void *)ATNHook_getpeername, ATNSocketFnGetpeername);
+        if (real.connectx) AddRebinding("_connectx", (void *)ATNHook_connectx, ATNSocketFnConnectx);
         atomic_store(&gInstalled, true);
         // Runs for every image already loaded, then for each later one
         // (LiveContainer guests, dlopen'd frameworks).
@@ -204,6 +319,7 @@ NSDictionary *ATNSocketHookCounters(void) {
         @"installed": @(atomic_load(&gInstalled)),
         @"images": @(atomic_load(&gImagesPatched)),
         @"slots": @(atomic_load(&gSlotsPatched)),
+        @"foreignHooks": @(atomic_load(&gForeignHooks)),
         @"redirected": @(c.redirected),
         @"tcpBlocked": @(c.tcpBlocked),
         @"udpBlocked": @(c.udpBlocked),
