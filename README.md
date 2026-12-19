@@ -16,7 +16,7 @@
   - `.appex` 확장 프로세스는 자동 건너뛰며, 시스템 데몬(패스키, Apple Pay, StoreKit, CloudKit, APNs, 외부 앱 실행 `openURL:`)에 간섭하지 않습니다.
 - **보안 저장소**: WireGuard `.conf` 원문과 프록시 인증 정보는 `NSUserDefaults`가 아닌 iOS Keychain(`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`)에 암호화 저장되며, 각 앱의 번들 ID 기준으로 격리됩니다.
 - **범용 인앱 설정 UI**:
-  - **세 손가락 길게 누르기 (0.65초)**: 어떤 앱 화면에서든 설정 대시보드를 즉시 호출할 수 있습니다.
+  - **볼륨 업 → 다운 → 업 → 다운**: 어떤 앱 화면에서든 볼륨 버튼을 순서대로 눌러 설정 대시보드를 즉시 호출할 수 있습니다.
   - **플로팅 상태 버튼 (선택)**: 화면 가장자리에 자동 흡착되는 드래그형 상태 칩을 켜고 끌 수 있습니다.
   - 파일 앱에서 `.conf` 가져오기, 클립보드 붙여넣기, 터널 DNS/외부 IP 실시간 진단 모달을 제공합니다.
 
@@ -27,7 +27,7 @@
    - **Sideloadly**: `Advanced Options` → `Inject dylibs/frameworks`에 `AppTunnel.dylib` 추가
    - **ESign / Feather**: 앱 서명 화면의 `라이브러리(Dylib) 추가`에서 `AppTunnel.dylib` 선택
    - **LiveContainer**: 대상 앱의 `Tweaks` 폴더에 `AppTunnel.dylib` 복사
-3. 앱을 실행한 뒤 화면 아무 곳이나 **세 손가락으로 0.65초 길게 눌러** AppTunnel 설정을 엽니다.
+3. 앱을 실행한 뒤 기기의 **볼륨 업 → 다운 → 업 → 다운** 버튼을 순서대로 눌러 AppTunnel 설정을 엽니다.
 4. WireGuard `.conf` 파일을 불러오거나 외부 프록시 정보를 입력하고 **터널 활성화**를 켠 뒤 앱을 완전히 종료했다가 다시 실행합니다.
 
 ## 프로젝트 구조

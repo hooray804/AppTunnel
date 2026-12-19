@@ -2,9 +2,10 @@
 #import "ATNCore.h"
 #import "ATNSettingsViewController.h"
 
-#import <objc/runtime.h>
+#import <AVFoundation/AVFoundation.h>
+#import <math.h>
 
-static const void *kATNGestureAttachedKey = &kATNGestureAttachedKey;
+static void *kATNVolumeKVOContext = &kATNVolumeKVOContext;
 
 static UIWindow *ATNFindKeyWindow(void) {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
@@ -24,9 +25,16 @@ static UIWindow *ATNFindKeyWindow(void) {
     return nil;
 }
 
-@interface ATNTriggerHost : NSObject <UIGestureRecognizerDelegate>
+@interface ATNTriggerHost : NSObject
 @property(nonatomic, strong, nullable) UIButton *floatingPill;
 @property(nonatomic, strong, nullable) UIView *statusDot;
+@property(nonatomic) BOOL volumeObserverInstalled;
+@property(nonatomic) float lastVolume;
+@property(nonatomic) NSInteger sequenceStep;
+@property(nonatomic) CFAbsoluteTime lastStepTime;
+@property(nonatomic) CFAbsoluteTime lastEventTime;
+@property(nonatomic) float lastEventVolume;
+@property(nonatomic) NSInteger lastEventDir;
 @end
 
 @implementation ATNTriggerHost
@@ -36,49 +44,142 @@ static UIWindow *ATNFindKeyWindow(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         inst = [ATNTriggerHost new];
+        inst.lastVolume = -1.0f;
+        inst.lastEventVolume = -1.0f;
     });
     return inst;
 }
 
+- (void)ensureVolumeObserver {
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    if (!self.volumeObserverInstalled) {
+        self.volumeObserverInstalled = YES;
+        self.lastVolume = session.outputVolume;
+        [session addObserver:self
+                  forKeyPath:@"outputVolume"
+                     options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionOld
+                     context:kATNVolumeKVOContext];
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserver:self selector:@selector(handleSystemVolumeNotification:) name:@"SystemVolumeDidChange" object:nil];
+        [nc addObserver:self selector:@selector(handleSystemVolumeNotification:) name:@"AVSystemController_SystemVolumeDidChangeNotification" object:nil];
+    }
+
+    if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+        if ([session.category isEqualToString:AVAudioSessionCategorySoloAmbient]) {
+            [session setCategory:AVAudioSessionCategoryAmbient
+                     withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                           error:nil];
+        }
+        [session setActive:YES error:nil];
+        self.lastVolume = session.outputVolume;
+    }
+}
+
+- (void)resetSequence {
+    self.sequenceStep = 0;
+    self.lastStepTime = 0;
+}
+
+- (void)processVolume:(float)vol explicitChange:(BOOL)explicitChange {
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        self.lastVolume = vol;
+        [self resetSequence];
+        return;
+    }
+
+    float prev = self.lastVolume;
+    self.lastVolume = vol;
+    if (prev < 0.0f) return;
+
+    NSInteger dir = 0;
+    float delta = vol - prev;
+    if (delta > 0.001f) {
+        dir = 1;
+    } else if (delta < -0.001f) {
+        dir = -1;
+    } else if (explicitChange) {
+        if (vol >= 0.999f) {
+            dir = 1;
+        } else if (vol <= 0.001f) {
+            dir = -1;
+        }
+    }
+    if (dir == 0) return;
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (self.lastEventTime > 0 && (now - self.lastEventTime) < 0.12 &&
+        self.lastEventDir == dir && fabsf(vol - self.lastEventVolume) < 0.001f) {
+        return;
+    }
+    self.lastEventTime = now;
+    self.lastEventVolume = vol;
+    self.lastEventDir = dir;
+
+    if (self.lastStepTime > 0 && (now - self.lastStepTime) > 1.5) {
+        self.sequenceStep = 0;
+    }
+
+    static const NSInteger kTargetSeq[4] = {1, -1, 1, -1};
+    if (dir == kTargetSeq[self.sequenceStep]) {
+        self.sequenceStep++;
+        self.lastStepTime = now;
+        if (self.sequenceStep == 4) {
+            [self resetSequence];
+            UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+            [haptic impactOccurred];
+            ATNPresentSettings();
+        }
+    } else if (dir == 1) {
+        self.sequenceStep = 1;
+        self.lastStepTime = now;
+    } else {
+        [self resetSequence];
+    }
+}
+
+- (void)handleSystemVolumeNotification:(NSNotification *)note {
+    NSDictionary *info = note.userInfo;
+    if (![info isKindOfClass:NSDictionary.class]) return;
+    NSString *reason = info[@"Reason"] ?: info[@"AVSystemController_AudioVolumeChangeReasonNotificationParameter"];
+    if (reason && ![reason isEqualToString:@"ExplicitVolumeChange"]) return;
+    NSNumber *volNum = info[@"Volume"] ?: info[@"AVSystemController_AudioVolumeNotificationParameter"];
+    if (![volNum isKindOfClass:NSNumber.class]) return;
+    float vol = volNum.floatValue;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self processVolume:vol explicitChange:YES];
+    });
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    if (context != kATNVolumeKVOContext) {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+        return;
+    }
+    NSNumber *newVal = change[NSKeyValueChangeNewKey];
+    if (![newVal isKindOfClass:NSNumber.class]) return;
+    float vol = newVal.floatValue;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self processVolume:vol explicitChange:NO];
+    });
+}
+
 - (void)attachToCurrentWindow {
+    [self ensureVolumeObserver];
+
     UIWindow *win = ATNFindKeyWindow();
     if (!win) return;
 
-    if (!objc_getAssociatedObject(win, kATNGestureAttachedKey)) {
-        UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc]
-            initWithTarget:self action:@selector(handleThreeFingerPress:)];
-        press.numberOfTouchesRequired = 3;
-        press.minimumPressDuration = 0.65;
-        press.cancelsTouchesInView = NO;
-        press.delaysTouchesBegan = NO;
-        press.delegate = self;
-        [win addGestureRecognizer:press];
-        objc_setAssociatedObject(win, kATNGestureAttachedKey, press, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-
     [self updateFloatingPillVisibility:ATNSettingFloatingButton() inWindow:win];
 
-    static NSString *const kHintShownKey = @"ATN.FirstLaunchHintShown";
+    static NSString *const kHintShownKey = @"ATN.FirstLaunchHintShown.v2";
     if (![NSUserDefaults.standardUserDefaults boolForKey:kHintShownKey]) {
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:kHintShownKey];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            ATNShowToast(@"세 손가락으로 길게 눌러 AppTunnel 설정을 열 수 있습니다");
+            ATNShowToast(@"볼륨 업·다운·업·다운으로 AppTunnel 설정을 열 수 있습니다");
         });
-    }
-}
-
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
-shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
-    (void)gestureRecognizer;
-    (void)otherGestureRecognizer;
-    return YES;
-}
-
-- (void)handleThreeFingerPress:(UILongPressGestureRecognizer *)gr {
-    if (gr.state == UIGestureRecognizerStateBegan) {
-        UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-        [haptic impactOccurred];
-        ATNPresentSettings();
     }
 }
 
@@ -200,6 +301,10 @@ void ATNTriggerInstall(void) {
         (void)n;
         [[ATNTriggerHost shared] attachToCurrentWindow];
     }];
+    [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        (void)n;
+        [[ATNTriggerHost shared] resetSequence];
+    }];
     [nc addObserverForName:UIWindowDidBecomeKeyNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         (void)n;
         [[ATNTriggerHost shared] attachToCurrentWindow];
@@ -233,15 +338,11 @@ void ATNPresentSettings(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIViewController *top = ATNFindKeyWindow().rootViewController;
         if (!top) return;
-        // Walk the whole presentation chain: with an alert or the diagnostics
-        // report on top of the dashboard, the old top-only check stacked a
-        // second dashboard on it.
         if (ATNIsSettingsNavigation(top)) return;
         while (top.presentedViewController != nil) {
             top = top.presentedViewController;
             if (ATNIsSettingsNavigation(top)) return;
         }
-        // Presenting from a controller that is mid-dismissal is dropped by UIKit.
         if (top.isBeingDismissed || top.isBeingPresented) return;
         ATNSettingsViewController *vc = [ATNSettingsViewController new];
         UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];

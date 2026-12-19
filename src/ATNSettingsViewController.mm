@@ -434,7 +434,7 @@ static NSString *ATNFormatBytes(long long b) {
         return [NSString stringWithFormat:@"%@ 트래픽이 외부 %@ 프록시로 라우팅됩니다.\n세션 %@개 · WebView %@개 적용됨",
             appName, ATNModeTitle(ATNActiveMode()), c[@"sessions"] ?: @0, c[@"webviews"] ?: @0];
     }
-    return [NSString stringWithFormat:@"시스템 VPN 없이 '%@' 앱 내부 트래픽만 독립적으로 라우팅합니다. (세 손가락 길게 누르기로 열기)", appName];
+    return [NSString stringWithFormat:@"시스템 VPN 없이 '%@' 앱 내부 트래픽만 독립적으로 라우팅합니다. (볼륨 업·다운·업·다운으로 열기)", appName];
 }
 
 #pragma mark - Actions
@@ -753,7 +753,7 @@ static NSString *ATNFormatBytes(long long b) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
     if (section == ATNSectionCompatibility) {
-        return @"패스키, Apple Pay, 푸시 알림 등 시스템 데몬 기능은 자동으로 우회되어 정상 동작합니다. 세 손가락 길게 누르기는 언제나 사용할 수 있습니다.";
+        return @"패스키, Apple Pay, 푸시 알림 등 시스템 데몬 기능은 자동으로 우회되어 정상 동작합니다. 볼륨 업·다운·업·다운 단축 입력은 언제나 사용할 수 있습니다.";
     }
     return nil;
 }
