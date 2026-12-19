@@ -1,0 +1,333 @@
+// Host-side tests for src/ATNSocketPolicy.c using real loopback sockets.
+// Build: cc -std=c11 -Wall -Wextra -Werror -Isrc tests/socket_policy_test.c src/ATNSocketPolicy.c
+#define _GNU_SOURCE
+#include "ATNSocketPolicy.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int failures = 0;
+#define CHECK(cond, ...)                                                  \
+    do {                                                                  \
+        if (!(cond)) {                                                    \
+            failures++;                                                   \
+            fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__);          \
+            fprintf(stderr, __VA_ARGS__);                                 \
+            fprintf(stderr, "\n");                                        \
+        }                                                                 \
+    } while (0)
+
+// ---- engine stub: port -> destination registry ----
+typedef struct { int used; int v6; uint8_t addr[16]; int addrLen; int port; } Entry;
+static Entry registry[65536];
+static int registrations = 0;
+
+static int stubRegister(int v6, int localPort, void *addr, int addrLen, int dstPort) {
+    Entry *e = &registry[localPort];
+    e->used = 1;
+    e->v6 = v6;
+    memcpy(e->addr, addr, (size_t)addrLen);
+    e->addrLen = addrLen;
+    e->port = dstPort;
+    registrations++;
+    return 0;
+}
+
+static int stubLookup(int v6, int localPort, void *outAddr, int *outLen, int *outPort) {
+    Entry *e = &registry[localPort];
+    if (!e->used || e->v6 != v6) return -1;
+    memcpy(outAddr, e->addr, (size_t)e->addrLen);
+    *outLen = e->addrLen;
+    *outPort = e->port;
+    return 0;
+}
+
+// ---- echo "redirect listener" ----
+static void *echoThread(void *arg) {
+    int ln = (int)(intptr_t)arg;
+    for (;;) {
+        int c = accept(ln, NULL, NULL);
+        if (c < 0) return NULL;
+        char buf[64];
+        ssize_t n = read(c, buf, sizeof(buf));
+        if (n > 0) (void)!write(c, buf, (size_t)n);
+        close(c);
+    }
+}
+
+static int startEcho(int family, int *portOut) {
+    int fd = socket(family, SOCK_STREAM, 0);
+    struct sockaddr_storage ss;
+    socklen_t len;
+    memset(&ss, 0, sizeof(ss));
+    if (family == AF_INET6) {
+        struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_addr = in6addr_loopback;
+        len = sizeof(*s6);
+    } else {
+        struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+        s4->sin_family = AF_INET;
+        s4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        len = sizeof(*s4);
+    }
+    if (fd < 0 || bind(fd, (struct sockaddr *)&ss, len) != 0 || listen(fd, 16) != 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    getsockname(fd, (struct sockaddr *)&ss, &len);
+    *portOut = family == AF_INET6 ? ntohs(((struct sockaddr_in6 *)&ss)->sin6_port)
+                                  : ntohs(((struct sockaddr_in *)&ss)->sin_port);
+    pthread_t t;
+    pthread_create(&t, NULL, echoThread, (void *)(intptr_t)fd);
+    pthread_detach(t);
+    return fd;
+}
+
+static struct sockaddr_in v4(const char *ip, int port) {
+    struct sockaddr_in s;
+    memset(&s, 0, sizeof(s));
+    s.sin_family = AF_INET;
+    s.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, ip, &s.sin_addr);
+    return s;
+}
+
+static struct sockaddr_in6 v6(const char *ip, int port) {
+    struct sockaddr_in6 s;
+    memset(&s, 0, sizeof(s));
+    s.sin6_family = AF_INET6;
+    s.sin6_port = htons((uint16_t)port);
+    inet_pton(AF_INET6, ip, &s.sin6_addr);
+    return s;
+}
+
+static int localPort(int fd) {
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    getsockname(fd, (struct sockaddr *)&ss, &len);
+    return ss.ss_family == AF_INET6 ? ntohs(((struct sockaddr_in6 *)&ss)->sin6_port)
+                                    : ntohs(((struct sockaddr_in *)&ss)->sin_port);
+}
+
+static int echoRoundTrip(int fd) {
+    if (write(fd, "ping", 4) != 4) return 0;
+    char buf[8] = {0};
+    return read(fd, buf, sizeof(buf)) == 4 && memcmp(buf, "ping", 4) == 0;
+}
+
+static ATNSocketRealFns realFns;
+static ATNSocketEngineFns engineFns = {stubRegister, stubLookup};
+
+static void init(int p4, int p6, bool strict, bool bypass, bool running) {
+    ATNSocketPolicyInit(&realFns, &engineFns, p4, p6, strict, bypass);
+    ATNSocketPolicySetTunnelRunning(running);
+}
+
+int main(void) {
+    realFns.connect = connect;
+    realFns.sendto = sendto;
+    realFns.sendmsg = sendmsg;
+    realFns.getpeername = getpeername;
+
+    int p4 = 0, p6 = 0;
+    if (startEcho(AF_INET, &p4) < 0) {
+        fprintf(stderr, "cannot start IPv4 echo listener\n");
+        return 1;
+    }
+    int haveV6 = startEcho(AF_INET6, &p6) >= 0;
+
+    // 1. Off-device TCP is redirected to the loopback listener while running,
+    //    registered under the socket's loopback source port, and getpeername
+    //    still reports the destination the app asked for.
+    init(p4, p6, false, true, true);
+    {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in dst = v4("203.0.113.5", 443);
+        int rc = ATNHook_connect(fd, (struct sockaddr *)&dst, sizeof(dst));
+        CHECK(rc == 0, "redirected connect failed: %s", strerror(errno));
+        int lp = localPort(fd);
+        CHECK(registry[lp].used && registry[lp].port == 443 && registry[lp].addrLen == 4 &&
+                  memcmp(registry[lp].addr, &dst.sin_addr, 4) == 0 && !registry[lp].v6,
+              "destination not registered under source port %d", lp);
+        struct sockaddr_in peer;
+        socklen_t plen = sizeof(peer);
+        CHECK(ATNHook_getpeername(fd, (struct sockaddr *)&peer, &plen) == 0 &&
+                  peer.sin_addr.s_addr == dst.sin_addr.s_addr && ntohs(peer.sin_port) == 443,
+              "getpeername did not report the original destination");
+        CHECK(echoRoundTrip(fd), "no data through redirected socket");
+        close(fd);
+    }
+
+    // 2. Best-effort mode with the tunnel down: TCP goes out directly.
+    init(p4, p6, false, true, false);
+    {
+        int before = registrations;
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        fcntl(fd, F_SETFL, O_NONBLOCK);
+        struct sockaddr_in dst = v4("203.0.113.5", 443);
+        ATNHook_connect(fd, (struct sockaddr *)&dst, sizeof(dst));
+        CHECK(registrations == before, "best-effort mode must not redirect while the tunnel is down");
+        close(fd);
+    }
+
+    // 3. Strict mode redirects even while the tunnel is down (the engine then
+    //    holds or resets the connection) ...
+    init(p4, p6, true, true, false);
+    {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in dst = v4("198.51.100.9", 80);
+        CHECK(ATNHook_connect(fd, (struct sockaddr *)&dst, sizeof(dst)) == 0, "strict redirect failed");
+        close(fd);
+    }
+    // ... and blocks when no redirect listener exists for the family.
+    init(0, 0, true, true, true);
+    {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in dst = v4("198.51.100.9", 80);
+        errno = 0;
+        CHECK(ATNHook_connect(fd, (struct sockaddr *)&dst, sizeof(dst)) == -1 && errno == ENETUNREACH,
+              "strict mode must block without a redirect port");
+        close(fd);
+    }
+
+    // 4. LAN and loopback bypass.
+    init(p4, p6, false, true, true);
+    {
+        int before = registrations;
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        fcntl(fd, F_SETFL, O_NONBLOCK);
+        struct sockaddr_in lan = v4("192.168.1.1", 80);
+        ATNHook_connect(fd, (struct sockaddr *)&lan, sizeof(lan));
+        CHECK(registrations == before, "LAN address must bypass when LAN bypass is on");
+        close(fd);
+
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in loop = v4("127.0.0.1", p4);
+        CHECK(ATNHook_connect(fd, (struct sockaddr *)&loop, sizeof(loop)) == 0 && registrations == before,
+              "loopback must always pass");
+        close(fd);
+    }
+    init(p4, p6, false, false, true);
+    {
+        int before = registrations;
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in lan = v4("192.168.1.1", 80);
+        CHECK(ATNHook_connect(fd, (struct sockaddr *)&lan, sizeof(lan)) == 0 && registrations == before + 1,
+              "LAN address must be tunneled when LAN bypass is off");
+        close(fd);
+    }
+
+    // 5. A socket the app already bound (wildcard, fixed port) keeps its port.
+    init(p4, p6, false, true, true);
+    {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in any = v4("0.0.0.0", 0);
+        bind(fd, (struct sockaddr *)&any, sizeof(any));
+        int bound = localPort(fd);
+        struct sockaddr_in dst = v4("203.0.113.77", 8443);
+        CHECK(ATNHook_connect(fd, (struct sockaddr *)&dst, sizeof(dst)) == 0, "pre-bound connect failed");
+        CHECK(registry[bound].used && registry[bound].port == 8443, "pre-bound source port not registered");
+        CHECK(echoRoundTrip(fd), "no data through pre-bound redirected socket");
+        close(fd);
+    }
+
+    // 6. IPv6 sockets, including IPv4-mapped destinations.
+    if (haveV6) {
+        int fd = socket(AF_INET6, SOCK_STREAM, 0);
+        struct sockaddr_in6 dst = v6("::ffff:203.0.113.5", 443);
+        CHECK(ATNHook_connect(fd, (struct sockaddr *)&dst, sizeof(dst)) == 0, "v6 redirect failed");
+        int lp = localPort(fd);
+        CHECK(registry[lp].used && registry[lp].v6 && registry[lp].addrLen == 4, "mapped dst not reduced to IPv4");
+        struct sockaddr_in6 peer;
+        socklen_t plen = sizeof(peer);
+        CHECK(ATNHook_getpeername(fd, (struct sockaddr *)&peer, &plen) == 0 &&
+                  memcmp(&peer.sin6_addr, &dst.sin6_addr, 16) == 0 && ntohs(peer.sin6_port) == 443,
+              "v6 getpeername did not report the mapped destination");
+        CHECK(echoRoundTrip(fd), "no data through v6 redirected socket");
+        close(fd);
+
+        fd = socket(AF_INET6, SOCK_STREAM, 0);
+        struct sockaddr_in6 dst6 = v6("2001:db8::1", 443);
+        CHECK(ATNHook_connect(fd, (struct sockaddr *)&dst6, sizeof(dst6)) == 0, "native v6 redirect failed");
+        lp = localPort(fd);
+        CHECK(registry[lp].used && registry[lp].addrLen == 16, "native v6 dst not registered");
+        close(fd);
+    } else {
+        fprintf(stderr, "note: no IPv6 loopback, skipping v6 cases\n");
+    }
+
+    // 7. UDP: QUIC blocked while running, DNS and local traffic pass,
+    //    everything off-device blocked in strict mode.
+    init(p4, p6, false, true, true);
+    {
+        int u = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in quic = v4("203.0.113.5", 443);
+        errno = 0;
+        CHECK(ATNHook_connect(u, (struct sockaddr *)&quic, sizeof(quic)) == -1 && errno == ENETUNREACH,
+              "QUIC connect must be blocked while the tunnel runs");
+        errno = 0;
+        CHECK(ATNHook_sendto(u, "x", 1, 0, (struct sockaddr *)&quic, sizeof(quic)) == -1 && errno == EHOSTUNREACH,
+              "QUIC sendto must be blocked");
+        struct sockaddr_in other = v4("203.0.113.5", 3478);
+        CHECK(ATNHook_sendto(u, "x", 1, 0, (struct sockaddr *)&other, sizeof(other)) == 1,
+              "non-QUIC UDP passes in best-effort mode");
+        struct sockaddr_in loop = v4("127.0.0.1", 9);
+        CHECK(ATNHook_sendto(u, "x", 1, 0, (struct sockaddr *)&loop, sizeof(loop)) == 1, "loopback UDP must pass");
+        struct msghdr msg;
+        struct iovec iov = {(void *)"x", 1};
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_name = &quic;
+        msg.msg_namelen = sizeof(quic);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        errno = 0;
+        CHECK(ATNHook_sendmsg(u, &msg, 0) == -1 && errno == EHOSTUNREACH, "QUIC sendmsg must be blocked");
+        close(u);
+
+        u = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in dns = v4("203.0.113.5", 53);
+        CHECK(ATNHook_connect(u, (struct sockaddr *)&dns, sizeof(dns)) == 0, "DNS over UDP must pass");
+        close(u);
+    }
+    init(p4, p6, true, true, false);
+    {
+        int u = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in other = v4("203.0.113.5", 3478);
+        errno = 0;
+        CHECK(ATNHook_connect(u, (struct sockaddr *)&other, sizeof(other)) == -1 && errno == ENETUNREACH,
+              "strict mode must block off-device UDP");
+        close(u);
+    }
+
+    // 8. A TCP socket given a destination in sendto is not treated as UDP.
+    init(p4, p6, true, true, true);
+    {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in loop = v4("127.0.0.1", p4);
+        connect(fd, (struct sockaddr *)&loop, sizeof(loop));
+        struct sockaddr_in far = v4("203.0.113.5", 443);
+        CHECK(ATNHook_sendto(fd, "ping", 4, 0, (struct sockaddr *)&far, sizeof(far)) != -1 || errno != EHOSTUNREACH,
+              "TCP sendto must not be blocked as UDP");
+        close(fd);
+    }
+
+    ATNSocketCounters c = ATNSocketPolicyCounters();
+    printf("redirected=%llu tcpBlocked=%llu udpBlocked=%llu\n", (unsigned long long)c.redirected,
+           (unsigned long long)c.tcpBlocked, (unsigned long long)c.udpBlocked);
+    if (failures) {
+        fprintf(stderr, "%d failure(s)\n", failures);
+        return 1;
+    }
+    printf("all socket policy tests passed\n");
+    return 0;
+}

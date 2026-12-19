@@ -8,6 +8,8 @@ LIBRARY_NAME = AppTunnel
 
 AppTunnel_FILES = \
 	src/ATNCore.mm \
+	src/ATNSocketHooks.mm \
+	src/ATNSocketPolicy.c \
 	src/ATNTriggerManager.mm \
 	src/ATNSettingsViewController.mm
 
