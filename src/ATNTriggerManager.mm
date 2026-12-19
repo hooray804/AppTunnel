@@ -36,7 +36,6 @@ static UIViewController *ATNTopViewController(void) {
 @interface ATNTriggerHost : NSObject <UIGestureRecognizerDelegate>
 @property(nonatomic, strong, nullable) UIButton *floatingPill;
 @property(nonatomic, strong, nullable) UIView *statusDot;
-@property(nonatomic) BOOL presented;
 @end
 
 @implementation ATNTriggerHost
@@ -92,6 +91,30 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 }
 
+- (void)clampPillToBounds:(UIView *)superview animated:(BOOL)animated {
+    UIView *v = self.floatingPill;
+    if (!v || !superview) return;
+    CGRect bounds = superview.bounds;
+    if (CGRectGetWidth(bounds) <= 0 || CGRectGetHeight(bounds) <= 0) return;
+    UIEdgeInsets safe = superview.safeAreaInsets;
+    CGFloat halfW = CGRectGetWidth(v.bounds) * 0.5;
+    CGFloat halfH = CGRectGetHeight(v.bounds) * 0.5;
+    CGFloat targetX = (v.center.x < CGRectGetMidX(bounds))
+        ? (safe.left + halfW + 10.0)
+        : (CGRectGetWidth(bounds) - safe.right - halfW - 10.0);
+    CGFloat minY = safe.top + halfH + 12.0;
+    CGFloat maxY = MAX(minY, CGRectGetHeight(bounds) - safe.bottom - halfH - 12.0);
+    CGFloat targetY = MAX(minY, MIN(maxY, v.center.y));
+    CGPoint target = CGPointMake(targetX, targetY);
+    if (animated) {
+        [UIView animateWithDuration:0.25 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            v.center = target;
+        } completion:nil];
+    } else {
+        v.center = target;
+    }
+}
+
 - (void)updateFloatingPillVisibility:(BOOL)visible inWindow:(UIWindow *)win {
     if (!visible) {
         [self.floatingPill removeFromSuperview];
@@ -135,10 +158,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         [win addSubview:self.floatingPill];
     }
     [win bringSubviewToFront:self.floatingPill];
+    [self clampPillToBounds:win animated:NO];
     [self refreshDotColor];
 }
 
 - (void)refreshDotColor {
+    if (!self.statusDot) return;
     ATNTunnelState st = ATNCurrentState();
     switch (st) {
         case ATNTunnelStateRunning:
@@ -172,19 +197,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     [pan setTranslation:CGPointZero inView:superview];
 
     if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
-        CGRect bounds = superview.bounds;
-        UIEdgeInsets safe = superview.safeAreaInsets;
-        CGFloat halfW = CGRectGetWidth(v.bounds) * 0.5;
-        CGFloat halfH = CGRectGetHeight(v.bounds) * 0.5;
-        CGFloat targetX = (v.center.x < CGRectGetMidX(bounds))
-            ? (safe.left + halfW + 10.0)
-            : (CGRectGetWidth(bounds) - safe.right - halfW - 10.0);
-        CGFloat minY = safe.top + halfH + 12.0;
-        CGFloat maxY = CGRectGetHeight(bounds) - safe.bottom - halfH - 12.0;
-        CGFloat targetY = MAX(minY, MIN(maxY, v.center.y));
-        [UIView animateWithDuration:0.25 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
-            v.center = CGPointMake(targetX, targetY);
-        } completion:nil];
+        [self clampPillToBounds:superview animated:YES];
     }
 }
 
@@ -200,11 +213,22 @@ void ATNTriggerInstall(void) {
         (void)n;
         [[ATNTriggerHost shared] attachToCurrentWindow];
     }];
+    [nc addObserverForName:UIDeviceOrientationDidChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        (void)n;
+        UIWindow *win = ATNFindKeyWindow();
+        if (win) [[ATNTriggerHost shared] clampPillToBounds:win animated:YES];
+    }];
 }
 
 void ATNTriggerSetFloatingVisible(BOOL visible) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [[ATNTriggerHost shared] updateFloatingPillVisibility:visible inWindow:ATNFindKeyWindow()];
+    });
+}
+
+void ATNTriggerRefreshStatus(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[ATNTriggerHost shared] refreshDotColor];
     });
 }
 

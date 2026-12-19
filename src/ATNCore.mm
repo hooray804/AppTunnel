@@ -414,6 +414,7 @@ static id (*origSharedSession)(id, SEL);
 static void (*origSetHTTP3)(id, SEL, BOOL);
 static id (*origWKDefaultStore)(id, SEL);
 static id (*origWKNonPersistentStore)(id, SEL);
+static id (*origWKStoreForID)(id, SEL, id);
 
 static id HookDefaultConfig(id self, SEL _cmd) {
     NSURLSessionConfiguration *c = origDefaultConfig(self, _cmd);
@@ -464,6 +465,11 @@ static id HookWKNonPersistentStore(id self, SEL _cmd) {
     ApplyProxyToWebDataStore(store);
     return store;
 }
+static id HookWKStoreForID(id self, SEL _cmd, id identifier) {
+    id store = origWKStoreForID(self, _cmd, identifier);
+    ApplyProxyToWebDataStore(store);
+    return store;
+}
 
 static void InstallNetworkHooks(void) {
     Class cfgMeta = object_getClass(NSURLSessionConfiguration.class);
@@ -483,15 +489,18 @@ static void InstallNetworkHooks(void) {
         }
     }
 
-    // Hook WKWebsiteDataStore dynamically if WebKit is present (no hard link to WebKit).
     if (gWebViewProxy) {
         Class wkStore = NSClassFromString(@"WKWebsiteDataStore");
         if (wkStore) {
             Class wkMeta = object_getClass(wkStore);
             SEL defSel = NSSelectorFromString(@"defaultDataStore");
             SEL nonPersSel = NSSelectorFromString(@"nonPersistentDataStore");
+            SEL idSel = NSSelectorFromString(@"dataStoreForIdentifier:");
             origWKDefaultStore = (id (*)(id, SEL))ReplaceIMP(wkMeta, defSel, (IMP)HookWKDefaultStore);
             origWKNonPersistentStore = (id (*)(id, SEL))ReplaceIMP(wkMeta, nonPersSel, (IMP)HookWKNonPersistentStore);
+            if ([wkStore respondsToSelector:idSel]) {
+                origWKStoreForID = (id (*)(id, SEL, id))ReplaceIMP(wkMeta, idSel, (IMP)HookWKStoreForID);
+            }
         }
     }
 }
@@ -529,21 +538,26 @@ static void FillRandomHex(char out[33]) {
     }
 }
 
+static void SetTunnelState(ATNTunnelState state) {
+    atomic_store(&gState, state);
+    ATNTriggerRefreshStatus();
+}
+
 static void StartWGEngineAsync(void) {
     dispatch_async(gSerialQueue, ^{
         ATNTunnelState st = ATNCurrentState();
-        if (st == ATNTunnelStateRunning || st == ATNTunnelStateFailed) return;
+        if (st == ATNTunnelStateRunning) return;
         OSStatus vaultSt = errSecSuccess;
         NSString *conf = VaultReadString(kVaultWGAccount, &vaultSt);
         if (!conf.length) {
-            atomic_store(&gState, ATNTunnelStateWaitingVault);
+            SetTunnelState(ATNTunnelStateWaitingVault);
             return;
         }
-        atomic_store(&gState, ATNTunnelStateStarting);
+        SetTunnelState(ATNTunnelStateStarting);
         int fd = gReservedFD;
         gReservedFD = -1;
         int port = ATN_StartTunnel((char *)conf.UTF8String, gLocalUser, gLocalPass, fd, gLocalPort);
-        atomic_store(&gState, port == gLocalPort ? ATNTunnelStateRunning : ATNTunnelStateFailed);
+        SetTunnelState(port == gLocalPort ? ATNTunnelStateRunning : ATNTunnelStateFailed);
     });
 }
 
@@ -551,14 +565,15 @@ void ATNRequestRebind(BOOL manual) {
     if (!gActive || ![gActiveMode isEqualToString:ATNModeWireGuard]) return;
     dispatch_async(gSerialQueue, ^{
         static CFAbsoluteTime lastAt = 0;
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        if (!manual && lastAt > 0 && (now - lastAt) < 2.0) return;
         ATNTunnelState st = ATNCurrentState();
-        if (st == ATNTunnelStateWaitingVault) {
+        if (st == ATNTunnelStateWaitingVault || st == ATNTunnelStateFailed) {
+            lastAt = now;
             StartWGEngineAsync();
             return;
         }
         if (st == ATNTunnelStateRunning) {
-            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-            if (!manual && lastAt > 0 && (now - lastAt) < 2.0) return;
             lastAt = now;
             ATN_Rebind();
             atomic_fetch_add(&gRebindCount, 1);
@@ -628,7 +643,7 @@ static void StartExternalProxyMode(void) {
             gExtPass = strdup((pass ?: @"").UTF8String);
         }
     }
-    atomic_store(&gState, gBlockTraffic ? ATNTunnelStateBlocked : ATNTunnelStateExternalProxy);
+    SetTunnelState(gBlockTraffic ? ATNTunnelStateBlocked : ATNTunnelStateExternalProxy);
     InstallNetworkHooks();
 }
 
@@ -712,7 +727,6 @@ NSString *ATNBuildDiagnosticsReport(NSDictionary<NSString *, NSString *> *extraC
 __attribute__((constructor))
 static void ATNEntryPoint(void) {
     @autoreleasepool {
-        // Never activate inside iOS App Extensions (.appex: Share Sheet, Widgets, Keyboards).
         if ([NSBundle.mainBundle.bundlePath hasSuffix:@".appex"]) return;
 
         gSerialQueue = dispatch_queue_create("com.apptunnel.serial", DISPATCH_QUEUE_SERIAL);
@@ -736,20 +750,23 @@ static void ATNEntryPoint(void) {
 
         FillRandomHex(gLocalUser);
         FillRandomHex(gLocalPass);
-        if (!ReserveLoopbackSocket()) {
-            gLocalPort = 1;
+        if (!ReserveLoopbackSocket() && !ReserveLoopbackSocket()) {
+            gBlockTraffic = YES;
+            gActive = YES;
+            SetTunnelState(ATNTunnelStateBlocked);
+            InstallNetworkHooks();
+            return;
         }
         gActive = YES;
-        atomic_store(&gState, ATNTunnelStateStarting);
+        SetTunnelState(ATNTunnelStateStarting);
         InstallNetworkHooks();
 
-        // Expose authenticated local HTTP CONNECT proxy for embedded C libraries (curl/FFmpeg).
         char envProxy[128];
         snprintf(envProxy, sizeof(envProxy), "http://%s:%s@127.0.0.1:%d", gLocalUser, gLocalPass, gLocalPort);
         setenv("http_proxy", envProxy, 1);
         setenv("https_proxy", envProxy, 1);
         if (gBypassLAN) {
-            setenv("no_proxy", "localhost,127.0.0.1,::1,.local", 1);
+            setenv("no_proxy", "localhost,127.0.0.1,::1,.local,home.arpa", 1);
         } else {
             unsetenv("no_proxy");
         }

@@ -16,10 +16,10 @@ jobs:
         working-directory: engine
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: engine/go.mod
           cache-dependency-path: engine/go.sum
@@ -43,36 +43,37 @@ jobs:
         run: go test -race -v ./...
 
   build-dylib:
-    name: Build Sideload AppTunnel.dylib (arm64)
+    name: Build Sideload AppTunnel (dylib & deb)
     runs-on: ubuntu-24.04
     needs: go-tests
     env:
       THEOS: ${{ github.workspace }}/.theos
+      PKG_VERSION: "1.0.0"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: engine/go.mod
           cache-dependency-path: engine/go.sum
 
       - name: Cache Theos toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         id: theos-cache
         with:
           path: ${{ env.THEOS }}
           key: roothide-theos-${{ runner.os }}-v1
 
-      - name: Install Theos (roothide Linux toolchain + iOS SDK)
+      - name: Install Theos
         if: steps.theos-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y fakeroot perl unzip curl
           bash -c "$(curl -fsSL https://raw.githubusercontent.com/roothide/theos/master/bin/install-theos)"
 
-      - name: Build Go WireGuard static engine (libapptunnel_engine.a)
+      - name: Build Go WireGuard static engine
         run: |
           TOOLCHAIN_BIN="$THEOS/toolchain/linux/iphone/bin"
           if [ ! -e "$TOOLCHAIN_BIN/aarch64-apple-darwin14-ranlib" ]; then
@@ -84,17 +85,26 @@ jobs:
           fi
           IOS_SDK=$(ls -d "$THEOS/sdks"/iPhoneOS*.sdk | sort -V | tail -n 1)
           CLANG="$TOOLCHAIN_BIN/clang"
-          echo "Using IOS_SDK=$IOS_SDK CLANG=$CLANG"
           PATH="$TOOLCHAIN_BIN:$PATH" IOS_SDK="$IOS_SDK" CLANG="$CLANG" bash engine/build-engine.sh
 
-      - name: Build AppTunnel.dylib
+      - name: Build AppTunnel.dylib and AppTunnel.deb
         run: |
           make FINALPACKAGE=1
           mkdir -p dist
           cp .theos/obj/AppTunnel.dylib dist/AppTunnel.dylib
-          ls -lh dist/AppTunnel.dylib
 
-      - name: Verify dylib linkage & symbols
+          PKG_DIR=$(mktemp -d)
+          mkdir -p "$PKG_DIR/DEBIAN" "$PKG_DIR/Library/MobileSubstrate/DynamicLibraries"
+          cp dist/AppTunnel.dylib "$PKG_DIR/Library/MobileSubstrate/DynamicLibraries/AppTunnel.dylib"
+          printf '{ Filter = { Bundles = ( "com.apple.UIKit" ); }; }\n' > "$PKG_DIR/Library/MobileSubstrate/DynamicLibraries/AppTunnel.plist"
+          printf 'Package: com.hooray804.apptunnel\nName: AppTunnel\nVersion: %s\nArchitecture: iphoneos-arm64\nDescription: Universal sideload-only iOS 17+ WireGuard and proxy tunnel tweak\nMaintainer: hooray804\nAuthor: hooray804\nSection: Tweaks\n' "$PKG_VERSION" > "$PKG_DIR/DEBIAN/control"
+          chmod 0755 "$PKG_DIR/DEBIAN" "$PKG_DIR/Library/MobileSubstrate/DynamicLibraries/AppTunnel.dylib"
+          chmod 0644 "$PKG_DIR/DEBIAN/control" "$PKG_DIR/Library/MobileSubstrate/DynamicLibraries/AppTunnel.plist"
+          dpkg-deb --root-owner-group -Zxz -b "$PKG_DIR" "dist/AppTunnel_${PKG_VERSION}_iphoneos-arm64.deb"
+          rm -rf "$PKG_DIR"
+          ls -lh dist/
+
+      - name: Verify dylib and deb outputs
         run: |
           TOOLCHAIN_BIN="$THEOS/toolchain/linux/iphone/bin"
           OBJDUMP=""
@@ -106,7 +116,6 @@ jobs:
           done
 
           if [ -n "$OBJDUMP" ]; then
-            echo "Inspecting Mach-O load commands with $OBJDUMP"
             if [[ "$OBJDUMP" == *otool ]]; then
               LOADS=$("$OBJDUMP" -L dist/AppTunnel.dylib)
             else
@@ -136,11 +145,21 @@ jobs:
             echo "ERROR: Expected iOS 17+ nw_proxy_config symbol not found!"
             exit 1
           fi
-          echo "Verification passed: clean sideload-only AppTunnel.dylib"
 
-      - name: Upload AppTunnel.dylib artifact
-        uses: actions/upload-artifact@v4
+          DEB_FILE="dist/AppTunnel_${PKG_VERSION}_iphoneos-arm64.deb"
+          dpkg-deb -I "$DEB_FILE"
+          dpkg-deb -c "$DEB_FILE" | grep -q "AppTunnel.dylib"
+
+      - name: Upload AppTunnel.dylib
+        uses: actions/upload-artifact@v7
         with:
-          name: AppTunnel-dylib-arm64
           path: dist/AppTunnel.dylib
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload AppTunnel.deb
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/AppTunnel_${{ env.PKG_VERSION }}_iphoneos-arm64.deb
+          archive: false
           if-no-files-found: error

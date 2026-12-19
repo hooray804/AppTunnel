@@ -11,7 +11,6 @@ import (
 	"strings"
 )
 
-// TunnelConfig represents a validated WireGuard .conf profile.
 type TunnelConfig struct {
 	PrivateKeyHex   string
 	PublicKeyHex    string
@@ -46,8 +45,8 @@ func splitCSV(v string) []string {
 	return out
 }
 
-// ParseTunnelConfig parses and validates a standard WireGuard INI configuration.
 func ParseTunnelConfig(raw string) (*TunnelConfig, error) {
+	raw = strings.TrimPrefix(raw, "\ufeff")
 	if len(raw) == 0 || len(raw) > 64*1024 {
 		return nil, errors.New("configuration is empty or too large")
 	}
@@ -119,8 +118,6 @@ func ParseTunnelConfig(raw string) (*TunnelConfig, error) {
 					return nil, errors.New("MTU must be between 1280 and 65535")
 				}
 				cfg.MTU = n
-			case "listenport", "table":
-				// Ignored for userspace app-local tunnel.
 			case "preup", "postup", "predown", "postdown":
 				return nil, fmt.Errorf("shell hook %q is not permitted", key)
 			}
@@ -158,6 +155,10 @@ func ParseTunnelConfig(raw string) (*TunnelConfig, error) {
 					cfg.AllowedIPs = append(cfg.AllowedIPs, pfx)
 				}
 			case "persistentkeepalive":
+				if strings.EqualFold(val, "off") {
+					cfg.Keepalive = 0
+					continue
+				}
 				n, err := strconv.Atoi(val)
 				if err != nil || n < 0 || n > 65535 {
 					return nil, errors.New("PersistentKeepalive must be 0..65535")
@@ -176,7 +177,6 @@ func ParseTunnelConfig(raw string) (*TunnelConfig, error) {
 		return nil, errors.New("missing Interface.Address")
 	}
 	if len(cfg.DNSServers) == 0 {
-		// Default to Cloudflare DNS inside tunnel if omitted.
 		cfg.DNSServers = []netip.Addr{netip.MustParseAddr("1.1.1.1")}
 	}
 	if cfg.PublicKeyHex == "" {
@@ -189,20 +189,19 @@ func ParseTunnelConfig(raw string) (*TunnelConfig, error) {
 		cfg.AllowedIPs = []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}
 	}
 
-	hasDefaultV4 := false
+	hasDefault := false
 	for _, pfx := range cfg.AllowedIPs {
-		if pfx.Bits() == 0 && pfx.Addr().Is4() {
-			hasDefaultV4 = true
+		if pfx.Bits() == 0 {
+			hasDefault = true
 			break
 		}
 	}
-	if !hasDefaultV4 {
-		return nil, errors.New("Peer.AllowedIPs must include 0.0.0.0/0")
+	if !hasDefault {
+		return nil, errors.New("Peer.AllowedIPs must include a default route (0.0.0.0/0 or ::/0)")
 	}
 	return cfg, nil
 }
 
-// ToUAPI formats the WireGuard UAPI configuration string for wireguard-go.
 func (c *TunnelConfig) ToUAPI(resolvedEndpoint netip.AddrPort) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "private_key=%s\n", c.PrivateKeyHex)
@@ -220,7 +219,6 @@ func (c *TunnelConfig) ToUAPI(resolvedEndpoint netip.AddrPort) string {
 	return b.String()
 }
 
-// SafeSummary returns non-secret metadata suitable for displaying in UI.
 func (c *TunnelConfig) SafeSummary() map[string]any {
 	addrs := make([]string, len(c.LocalAddrs))
 	for i, a := range c.LocalAddrs {

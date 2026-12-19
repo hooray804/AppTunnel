@@ -13,9 +13,8 @@ const http407Response = "HTTP/1.1 407 Proxy Authentication Required\r\n" +
 	"Proxy-Authenticate: Basic realm=\"AppTunnel\"\r\n" +
 	"Content-Length: 0\r\nConnection: close\r\n\r\n"
 
-// handleHTTPConnect handles authenticated HTTP/1.1 CONNECT tunneling.
 func (t *Tunnel) handleHTTPConnect(client net.Conn, br *bufio.Reader) {
-	var headerLines []string
+	headerLines := make([]string, 0, 8)
 	totalBytes := 0
 	for {
 		line, err := br.ReadString('\n')
@@ -23,7 +22,7 @@ func (t *Tunnel) handleHTTPConnect(client net.Conn, br *bufio.Reader) {
 			return
 		}
 		totalBytes += len(line)
-		if totalBytes > 16*1024 {
+		if totalBytes > 16*1024 || len(headerLines) >= 64 {
 			t.stats.badReq.Add(1)
 			_, _ = io.WriteString(client, "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n")
 			return

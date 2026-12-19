@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -26,6 +27,12 @@ var relayBufPool = sync.Pool{
 	},
 }
 
+var readerPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, 4096)
+	},
+}
+
 type tunnelStats struct {
 	totalConns  atomic.Int64
 	activeConns atomic.Int64
@@ -41,9 +48,8 @@ type tunnelStats struct {
 	relistens   atomic.Int64
 }
 
-// Tunnel hosts an in-process wireguard-go + gVisor userspace network stack
-// and exposes an authenticated loopback SOCKS5 / HTTP CONNECT server.
 type Tunnel struct {
+	cfg      *TunnelConfig
 	dev      *device.Device
 	netStack *netstack.Net
 	user     []byte
@@ -51,20 +57,21 @@ type Tunnel struct {
 	port     int
 	started  time.Time
 
-	mu       sync.Mutex
-	listener net.Listener
-	conns    map[net.Conn]struct{}
-	closed   atomic.Bool
+	mu           sync.Mutex
+	listener     net.Listener
+	lastEndpoint netip.AddrPort
+	conns        map[net.Conn]struct{}
+	closed       atomic.Bool
 
 	dialTimeout time.Duration
 	stats       tunnelStats
 }
 
-func resolveEndpointAddr(host string, port int) (netip.AddrPort, error) {
+func resolveEndpointAddr(host string, port int, timeout time.Duration) (netip.AddrPort, error) {
 	if addr, err := netip.ParseAddr(host); err == nil {
 		return netip.AddrPortFrom(addr.Unmap(), uint16(port)), nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	if err != nil || len(ips) == 0 {
@@ -78,12 +85,11 @@ func resolveEndpointAddr(host string, port int) (netip.AddrPort, error) {
 	return netip.AddrPortFrom(ips[0], uint16(port)), nil
 }
 
-// NewTunnel creates and starts a userspace WireGuard tunnel on the given listener (or a new loopback port).
 func NewTunnel(cfg *TunnelConfig, user, pass string, prebound net.Listener, fallbackPort int) (*Tunnel, error) {
 	if len(user) == 0 || len(pass) == 0 || len(user) > 255 || len(pass) > 255 {
 		return nil, errors.New("invalid local proxy credentials")
 	}
-	ep, err := resolveEndpointAddr(cfg.EndpointHost, cfg.EndpointPort)
+	ep, err := resolveEndpointAddr(cfg.EndpointHost, cfg.EndpointPort, 10*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -117,15 +123,17 @@ func NewTunnel(cfg *TunnelConfig, user, pass string, prebound net.Listener, fall
 	}
 
 	t := &Tunnel{
-		dev:         dev,
-		netStack:    netStack,
-		user:        []byte(user),
-		pass:        []byte(pass),
-		port:        port,
-		started:     time.Now(),
-		listener:    ln,
-		conns:       make(map[net.Conn]struct{}),
-		dialTimeout: 15 * time.Second,
+		cfg:          cfg,
+		dev:          dev,
+		netStack:     netStack,
+		user:         []byte(user),
+		pass:         []byte(pass),
+		port:         port,
+		started:      time.Now(),
+		listener:     ln,
+		lastEndpoint: ep,
+		conns:        make(map[net.Conn]struct{}),
+		dialTimeout:  15 * time.Second,
 	}
 	go t.acceptLoop(ln)
 	return t, nil
@@ -199,7 +207,7 @@ func (t *Tunnel) rebindListener(old net.Listener) {
 	if t.port <= 0 {
 		return
 	}
-	for attempt := 0; !t.closed.Load(); attempt++ {
+	for attempt := 0; attempt < 20 && !t.closed.Load(); attempt++ {
 		t.mu.Lock()
 		if t.listener != old || t.closed.Load() {
 			t.mu.Unlock()
@@ -223,12 +231,34 @@ func (t *Tunnel) rebindListener(old net.Listener) {
 	}
 }
 
-// Rebind reopens the UDP socket after network transitions (Wi-Fi <-> Cellular)
-// and verifies the local loopback listener is still alive after iOS suspension.
+func (t *Tunnel) refreshDynamicEndpoint() {
+	if t.cfg == nil {
+		return
+	}
+	if _, err := netip.ParseAddr(t.cfg.EndpointHost); err == nil {
+		return
+	}
+	ep, err := resolveEndpointAddr(t.cfg.EndpointHost, t.cfg.EndpointPort, 4*time.Second)
+	if err != nil {
+		return
+	}
+	t.mu.Lock()
+	changed := ep != t.lastEndpoint
+	if changed {
+		t.lastEndpoint = ep
+	}
+	t.mu.Unlock()
+	if changed && !t.closed.Load() {
+		uapi := fmt.Sprintf("public_key=%s\nendpoint=%s\n", t.cfg.PublicKeyHex, ep.String())
+		_ = t.dev.IpcSet(uapi)
+	}
+}
+
 func (t *Tunnel) Rebind() error {
 	if t.closed.Load() {
 		return net.ErrClosed
 	}
+	t.refreshDynamicEndpoint()
 	err := t.dev.BindUpdate()
 	if err == nil {
 		t.stats.rebinds.Add(1)
@@ -246,7 +276,13 @@ func (t *Tunnel) Rebind() error {
 
 func (t *Tunnel) serveClient(c net.Conn) {
 	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
-	br := bufio.NewReaderSize(c, 4096)
+	br := readerPool.Get().(*bufio.Reader)
+	br.Reset(c)
+	defer func() {
+		br.Reset(nil)
+		readerPool.Put(br)
+	}()
+
 	peek, err := br.Peek(1)
 	if err != nil {
 		return
@@ -334,7 +370,6 @@ func (t *Tunnel) relay(client net.Conn, clientReader *bufio.Reader, upstream net
 	<-upDone
 }
 
-// ResolveInTunnel resolves a hostname exclusively through the WireGuard tunnel DNS.
 func (t *Tunnel) ResolveInTunnel(host string, timeout time.Duration) (int, time.Duration, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -343,7 +378,6 @@ func (t *Tunnel) ResolveInTunnel(host string, timeout time.Duration) (int, time.
 	return len(addrs), time.Since(start), err
 }
 
-// Status returns a privacy-safe metrics snapshot (no keys, endpoints, or hostnames).
 func (t *Tunnel) Status() map[string]any {
 	out := map[string]any{
 		"running":   !t.closed.Load(),
