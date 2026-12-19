@@ -47,6 +47,8 @@ static char *gExtPass = NULL;
 
 static dispatch_queue_t gSerialQueue;
 
+static NSDictionary *gLaunchNetworkSettings = nil;
+
 static atomic_uint gSessionsHooked;
 static atomic_uint gConfigsHooked;
 static atomic_uint gWebViewsHooked;
@@ -103,6 +105,37 @@ NSDictionary<NSString *, NSString *> *ATNSettingProxyServer(void) {
     NSString *port = [d[@"port"] isKindOfClass:NSString.class] ? d[@"port"] : @"";
     NSString *user = [d[@"username"] isKindOfClass:NSString.class] ? d[@"username"] : @"";
     return @{@"host": host, @"port": port, @"username": user};
+}
+
+// Incremented whenever Keychain-held secrets change (WireGuard profile,
+// proxy password) so the UI can tell a restart is needed without hashing them.
+static void BumpSecretsRevision(void) {
+    SavePref(@"secretsRev", @([LoadPrefs()[@"secretsRev"] integerValue] + 1));
+}
+
+// Every setting that is only applied at launch. Values are read through the
+// accessors so "unset" and "explicitly default" compare equal.
+static NSDictionary *NetworkSettingsSnapshot(void) {
+    NSString *mode = ATNSettingMode();
+    NSMutableDictionary *d = [@{
+        @"enabled": @(ATNSettingEnabled()),
+        @"mode": mode,
+        @"webViewProxy": @(ATNSettingWebViewProxy()),
+        @"bypassLAN": @(ATNSettingBypassLAN()),
+        @"strictFailClosed": @(ATNSettingStrictFailClosed()),
+        @"secretsRev": @([LoadPrefs()[@"secretsRev"] integerValue]),
+    } mutableCopy];
+    if (![mode isEqualToString:ATNModeWireGuard]) {
+        [d addEntriesFromDictionary:ATNSettingProxyServer()];
+    }
+    return d;
+}
+
+BOOL ATNNeedsRestart(void) {
+    NSDictionary *now = NetworkSettingsSnapshot();
+    NSDictionary *launch = gLaunchNetworkSettings ?: @{};
+    if (![launch[@"enabled"] boolValue] && ![now[@"enabled"] boolValue]) return NO;
+    return ![now isEqualToDictionary:launch];
 }
 
 BOOL ATNIsActiveThisLaunch(void) { return gActive; }
@@ -216,6 +249,7 @@ BOOL ATNImportWGConfig(NSString *confText, NSString **errorOut) {
         if (errorOut) *errorOut = [NSString stringWithFormat:@"키체인 저장 오류 (%d)", (int)st];
         return NO;
     }
+    BumpSecretsRevision();
     return YES;
 }
 
@@ -225,6 +259,7 @@ BOOL ATNDeleteWGConfig(NSString **errorOut) {
         if (errorOut) *errorOut = [NSString stringWithFormat:@"키체인 삭제 오류 (%d)", (int)st];
         return NO;
     }
+    if (st == errSecSuccess) BumpSecretsRevision();
     if ([ATNSettingMode() isEqualToString:ATNModeWireGuard]) {
         ATNSetSettingEnabled(NO);
     }
@@ -287,6 +322,7 @@ BOOL ATNSaveConnectionSettings(NSString *mode,
             if (errorOut) *errorOut = [NSString stringWithFormat:@"키체인 저장 오류 (%d)", (int)st];
             return NO;
         }
+        if (st == errSecSuccess) BumpSecretsRevision();
     }
 
     NSMutableDictionary *d = [LoadPrefs() mutableCopy];
@@ -760,6 +796,14 @@ NSDictionary *ATNEngineStatus(void) {
     return ParseGoJSON(ATN_GetStatus()) ?: @{@"running": @NO};
 }
 
+NSString *ATNEngineLastError(void) {
+    if (!gActive || ![gActiveMode isEqualToString:ATNModeWireGuard]) return nil;
+    NSDictionary *st = ATNEngineStatus();
+    if ([st[@"running"] boolValue]) return nil;
+    NSString *err = st[@"error"];
+    return ([err isKindOfClass:NSString.class] && err.length) ? err : nil;
+}
+
 NSDictionary *ATNHookCounters(void) {
     return @{
         @"configs": @(atomic_load(&gConfigsHooked)),
@@ -835,6 +879,7 @@ static void ATNEntryPoint(void) {
     @autoreleasepool {
         if ([NSBundle.mainBundle.bundlePath hasSuffix:@".appex"]) return;
 
+        gLaunchNetworkSettings = NetworkSettingsSnapshot();
         gSerialQueue = dispatch_queue_create("com.apptunnel.serial", DISPATCH_QUEUE_SERIAL);
         ATNTriggerInstall();
 

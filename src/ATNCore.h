@@ -53,6 +53,10 @@ void ATNSetSettingFloatingButton(BOOL enabled);
 // Runtime state
 BOOL ATNIsSupportedOS(void);
 BOOL ATNIsActiveThisLaunch(void);
+// YES when any setting that is only read at launch differs from this launch.
+BOOL ATNNeedsRestart(void);
+// Last engine start error (WireGuard mode), or nil.
+NSString *_Nullable ATNEngineLastError(void);
 NSString *ATNActiveMode(void);
 ATNTunnelState ATNCurrentState(void);
 NSDictionary *ATNEngineStatus(void);

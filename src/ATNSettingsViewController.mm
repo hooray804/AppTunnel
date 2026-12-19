@@ -256,9 +256,7 @@ static NSString *ATNFormatBytes(long long b) {
 }
 
 - (BOOL)needsRestart {
-    if (ATNSettingEnabled() != ATNIsActiveThisLaunch()) return YES;
-    if (ATNIsActiveThisLaunch() && ![ATNActiveMode() isEqualToString:ATNSettingMode()]) return YES;
-    return NO;
+    return ATNNeedsRestart();
 }
 
 - (void)reloadAll {
@@ -406,6 +404,14 @@ static NSString *ATNFormatBytes(long long b) {
             es[@"active"] ?: @0,
             es[@"total"] ?: @0];
     }
+    if (st == ATNTunnelStateFailed) {
+        NSString *err = ATNEngineLastError();
+        return [NSString stringWithFormat:@"엔진을 시작하지 못했습니다%@\n잠시 후 자동으로 다시 시도합니다.",
+            err ? [NSString stringWithFormat:@": %@", err] : @""];
+    }
+    if (st == ATNTunnelStateBlocked) {
+        return @"프록시 설정이나 키체인을 읽지 못해 트래픽을 차단하고 있습니다. 설정을 확인한 뒤 앱을 재시작하세요.";
+    }
     if (st == ATNTunnelStateExternalProxy) {
         NSDictionary *c = ATNHookCounters();
         return [NSString stringWithFormat:@"%@ 트래픽이 외부 %@ 프록시로 라우팅됩니다.\n세션 %@개 · WebView %@개 적용됨",
@@ -472,6 +478,7 @@ static NSString *ATNFormatBytes(long long b) {
     else if (sw == self.lanBypassSwitch) ATNSetSettingBypassLAN(sw.on);
     else if (sw == self.strictSwitch) ATNSetSettingStrictFailClosed(sw.on);
     ATNShowToast(@"앱 재시작 후 적용됩니다");
+    [self rebuildHeaderCard];
 }
 
 - (void)floatingChanged:(UISwitch *)sw {
