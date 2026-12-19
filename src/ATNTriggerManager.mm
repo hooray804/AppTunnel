@@ -24,15 +24,6 @@ static UIWindow *ATNFindKeyWindow(void) {
     return nil;
 }
 
-static UIViewController *ATNTopViewController(void) {
-    UIWindow *win = ATNFindKeyWindow();
-    UIViewController *vc = win.rootViewController;
-    while (vc.presentedViewController != nil) {
-        vc = vc.presentedViewController;
-    }
-    return vc;
-}
-
 @interface ATNTriggerHost : NSObject <UIGestureRecognizerDelegate>
 @property(nonatomic, strong, nullable) UIButton *floatingPill;
 @property(nonatomic, strong, nullable) UIView *statusDot;
@@ -232,14 +223,26 @@ void ATNTriggerRefreshStatus(void) {
     });
 }
 
+static BOOL ATNIsSettingsNavigation(UIViewController *vc) {
+    if (![vc isKindOfClass:UINavigationController.class]) return NO;
+    UIViewController *root = [(UINavigationController *)vc viewControllers].firstObject;
+    return [root isKindOfClass:ATNSettingsViewController.class];
+}
+
 void ATNPresentSettings(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        UIViewController *top = ATNTopViewController();
+        UIViewController *top = ATNFindKeyWindow().rootViewController;
         if (!top) return;
-        if ([top isKindOfClass:UINavigationController.class]) {
-            UIViewController *root = [(UINavigationController *)top viewControllers].firstObject;
-            if ([root isKindOfClass:ATNSettingsViewController.class]) return;
+        // Walk the whole presentation chain: with an alert or the diagnostics
+        // report on top of the dashboard, the old top-only check stacked a
+        // second dashboard on it.
+        if (ATNIsSettingsNavigation(top)) return;
+        while (top.presentedViewController != nil) {
+            top = top.presentedViewController;
+            if (ATNIsSettingsNavigation(top)) return;
         }
+        // Presenting from a controller that is mid-dismissal is dropped by UIKit.
+        if (top.isBeingDismissed || top.isBeingPresented) return;
         ATNSettingsViewController *vc = [ATNSettingsViewController new];
         UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
         nav.modalPresentationStyle = UIModalPresentationPageSheet;

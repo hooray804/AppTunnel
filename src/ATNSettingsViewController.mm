@@ -5,6 +5,23 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <stdlib.h>
 
+// Matches the engine's own .conf size limit; checked before reading so a
+// wrong pick (video, archive) is not loaded into memory.
+static const unsigned long long kATNMaxConfBytes = 64 * 1024;
+
+// Decodes .conf bytes: UTF-8 (with or without BOM) first, then UTF-16 with a
+// BOM as written by some Windows editors.
+static NSString *ATNDecodeConfData(NSData *data) {
+    if (!data.length) return nil;
+    NSString *txt = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (txt) return txt;
+    const uint8_t *b = (const uint8_t *)data.bytes;
+    if (data.length >= 2 && ((b[0] == 0xFF && b[1] == 0xFE) || (b[0] == 0xFE && b[1] == 0xFF))) {
+        return [[NSString alloc] initWithData:data encoding:NSUTF16StringEncoding];
+    }
+    return nil;
+}
+
 typedef NS_ENUM(NSInteger, ATNSection) {
     ATNSectionControl = 0,
     ATNSectionProfileOrServer,
@@ -512,6 +529,10 @@ static NSString *ATNFormatBytes(long long b) {
         ATNShowToast(@"클립보드가 비어 있습니다");
         return;
     }
+    if ([txt lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > kATNMaxConfBytes) {
+        [self showAlert:@"프로필 오류" message:@"클립보드 내용이 너무 큽니다 (최대 64KB)."];
+        return;
+    }
     [self applyWGConf:txt];
 }
 
@@ -552,10 +573,19 @@ static NSString *ATNFormatBytes(long long b) {
     if (!url) return;
     BOOL scoped = [url startAccessingSecurityScopedResource];
     NSError *err = nil;
-    NSString *txt = [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:&err];
+    NSNumber *size = nil;
+    [url getResourceValue:&size forKey:NSURLFileSizeKey error:NULL];
+    BOOL tooLarge = size && size.unsignedLongLongValue > kATNMaxConfBytes;
+    NSData *data = tooLarge ? nil : [NSData dataWithContentsOfURL:url options:NSDataReadingUncached error:&err];
     if (scoped) [url stopAccessingSecurityScopedResource];
+    if (tooLarge || data.length > kATNMaxConfBytes) {
+        [self showAlert:@"파일 읽기 실패" message:@"WireGuard .conf 파일이 아닌 것 같습니다 (최대 64KB)."];
+        return;
+    }
+    NSString *txt = ATNDecodeConfData(data);
     if (!txt.length) {
-        [self showAlert:@"파일 읽기 실패" message:err.localizedDescription ?: @"파일을 읽을 수 없습니다."];
+        [self showAlert:@"파일 읽기 실패"
+                message:err.localizedDescription ?: @"파일을 읽을 수 없거나 텍스트(UTF-8) 형식이 아닙니다."];
         return;
     }
     [self applyWGConf:txt];
@@ -601,7 +631,9 @@ static NSString *ATNFormatBytes(long long b) {
         if (!strongSelf) return;
         strongSelf.busy = NO;
         if (e || r.statusCode != 200 || !d.length) {
-            NSString *msg = [NSString stringWithFormat:@"실패 (HTTP %ld)", (long)r.statusCode];
+            NSString *msg = e
+                ? [NSString stringWithFormat:@"실패 (%@)", e.localizedDescription ?: @"알 수 없는 오류"]
+                : [NSString stringWithFormat:@"실패 (HTTP %ld)", (long)r.statusCode];
             strongSelf.countrySummary = msg;
             strongSelf.checks[@"country"] = msg;
         } else {
@@ -654,8 +686,13 @@ static NSString *ATNFormatBytes(long long b) {
         __strong ATNSettingsViewController *strongSelf = weakSelf;
         if (!strongSelf) return;
         BOOL ok = !e && r.statusCode == 204;
-        [lines addObject:[NSString stringWithFormat:@"HTTPS 연결: %@ (HTTP %ld, %.1f초)", ok ? @"정상" : @"실패", (long)r.statusCode, sec]];
-        strongSelf.checks[@"https"] = [NSString stringWithFormat:@"HTTP %ld %.1fs", (long)r.statusCode, sec];
+        if (e) {
+            [lines addObject:[NSString stringWithFormat:@"HTTPS 연결: 실패 (%@ %ld, %.1f초)", e.domain, (long)e.code, sec]];
+            strongSelf.checks[@"https"] = [NSString stringWithFormat:@"%@ %ld %.1fs", e.domain, (long)e.code, sec];
+        } else {
+            [lines addObject:[NSString stringWithFormat:@"HTTPS 연결: %@ (HTTP %ld, %.1f초)", ok ? @"정상" : @"실패", (long)r.statusCode, sec]];
+            strongSelf.checks[@"https"] = [NSString stringWithFormat:@"HTTP %ld %.1fs", (long)r.statusCode, sec];
+        }
         strongSelf.busy = NO;
         strongSelf.diagSummary = ok ? @"정상 통과" : @"실패 — 리포트 확인";
         [strongSelf reloadAll];
