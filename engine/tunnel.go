@@ -1,0 +1,391 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/subtle"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun/netstack"
+)
+
+var relayBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+type tunnelStats struct {
+	totalConns  atomic.Int64
+	activeConns atomic.Int64
+	failedConns atomic.Int64
+	dnsErrors   atomic.Int64
+	socksConns  atomic.Int64
+	httpConns   atomic.Int64
+	authFail    atomic.Int64
+	badReq      atomic.Int64
+	txBytes     atomic.Int64
+	rxBytes     atomic.Int64
+	rebinds     atomic.Int64
+	relistens   atomic.Int64
+}
+
+// Tunnel hosts an in-process wireguard-go + gVisor userspace network stack
+// and exposes an authenticated loopback SOCKS5 / HTTP CONNECT server.
+type Tunnel struct {
+	dev      *device.Device
+	netStack *netstack.Net
+	user     []byte
+	pass     []byte
+	port     int
+	started  time.Time
+
+	mu       sync.Mutex
+	listener net.Listener
+	conns    map[net.Conn]struct{}
+	closed   atomic.Bool
+
+	dialTimeout time.Duration
+	stats       tunnelStats
+}
+
+func resolveEndpointAddr(host string, port int) (netip.AddrPort, error) {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return netip.AddrPortFrom(addr.Unmap(), uint16(port)), nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil || len(ips) == 0 {
+		return netip.AddrPort{}, errors.New("could not resolve WireGuard endpoint hostname")
+	}
+	for _, ip := range ips {
+		if ip.Unmap().Is4() {
+			return netip.AddrPortFrom(ip.Unmap(), uint16(port)), nil
+		}
+	}
+	return netip.AddrPortFrom(ips[0], uint16(port)), nil
+}
+
+// NewTunnel creates and starts a userspace WireGuard tunnel on the given listener (or a new loopback port).
+func NewTunnel(cfg *TunnelConfig, user, pass string, prebound net.Listener, fallbackPort int) (*Tunnel, error) {
+	if len(user) == 0 || len(pass) == 0 || len(user) > 255 || len(pass) > 255 {
+		return nil, errors.New("invalid local proxy credentials")
+	}
+	ep, err := resolveEndpointAddr(cfg.EndpointHost, cfg.EndpointPort)
+	if err != nil {
+		return nil, err
+	}
+
+	tunDev, netStack, err := netstack.CreateNetTUN(cfg.LocalAddrs, cfg.DNSServers, cfg.MTU)
+	if err != nil {
+		return nil, errors.New("failed to initialize userspace netstack")
+	}
+	dev := device.NewDevice(tunDev, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+	if err := dev.IpcSet(cfg.ToUAPI(ep)); err != nil {
+		dev.Close()
+		return nil, errors.New("failed to apply WireGuard UAPI configuration")
+	}
+	if err := dev.Up(); err != nil {
+		dev.Close()
+		return nil, errors.New("failed to bring up WireGuard device")
+	}
+
+	ln := prebound
+	if ln == nil {
+		ln, err = net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(fallbackPort)))
+		if err != nil {
+			dev.Close()
+			return nil, errors.New("failed to bind local loopback proxy")
+		}
+	}
+
+	port := fallbackPort
+	if ta, ok := ln.Addr().(*net.TCPAddr); ok {
+		port = ta.Port
+	}
+
+	t := &Tunnel{
+		dev:         dev,
+		netStack:    netStack,
+		user:        []byte(user),
+		pass:        []byte(pass),
+		port:        port,
+		started:     time.Now(),
+		listener:    ln,
+		conns:       make(map[net.Conn]struct{}),
+		dialTimeout: 15 * time.Second,
+	}
+	go t.acceptLoop(ln)
+	return t, nil
+}
+
+func (t *Tunnel) Port() int { return t.port }
+
+func (t *Tunnel) Close() {
+	if t.closed.Swap(true) {
+		return
+	}
+	t.mu.Lock()
+	if t.listener != nil {
+		_ = t.listener.Close()
+	}
+	for c := range t.conns {
+		_ = c.Close()
+	}
+	t.mu.Unlock()
+	t.dev.Close()
+}
+
+func (t *Tunnel) verifyCredentials(u, p []byte) bool {
+	return subtle.ConstantTimeCompare(u, t.user)&subtle.ConstantTimeCompare(p, t.pass) == 1
+}
+
+func (t *Tunnel) trackConn(c net.Conn) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed.Load() {
+		return false
+	}
+	t.conns[c] = struct{}{}
+	return true
+}
+
+func (t *Tunnel) untrackConn(c net.Conn) {
+	t.mu.Lock()
+	delete(t.conns, c)
+	t.mu.Unlock()
+}
+
+func (t *Tunnel) acceptLoop(ln net.Listener) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			if t.closed.Load() {
+				return
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				time.Sleep(25 * time.Millisecond)
+				continue
+			}
+			t.rebindListener(ln)
+			return
+		}
+		if !t.trackConn(c) {
+			_ = c.Close()
+			return
+		}
+		go func(conn net.Conn) {
+			defer t.untrackConn(conn)
+			defer conn.Close()
+			t.serveClient(conn)
+		}(c)
+	}
+}
+
+func (t *Tunnel) rebindListener(old net.Listener) {
+	if t.port <= 0 {
+		return
+	}
+	for attempt := 0; !t.closed.Load(); attempt++ {
+		t.mu.Lock()
+		if t.listener != old || t.closed.Load() {
+			t.mu.Unlock()
+			return
+		}
+		_ = old.Close()
+		ln, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(t.port)))
+		if err == nil {
+			t.listener = ln
+			t.stats.relistens.Add(1)
+			t.mu.Unlock()
+			go t.acceptLoop(ln)
+			return
+		}
+		t.mu.Unlock()
+		backoff := time.Duration(attempt+1) * 150 * time.Millisecond
+		if backoff > 2*time.Second {
+			backoff = 2 * time.Second
+		}
+		time.Sleep(backoff)
+	}
+}
+
+// Rebind reopens the UDP socket after network transitions (Wi-Fi <-> Cellular)
+// and verifies the local loopback listener is still alive after iOS suspension.
+func (t *Tunnel) Rebind() error {
+	if t.closed.Load() {
+		return net.ErrClosed
+	}
+	err := t.dev.BindUpdate()
+	if err == nil {
+		t.stats.rebinds.Add(1)
+	}
+	t.mu.Lock()
+	ln := t.listener
+	t.mu.Unlock()
+	if probe, derr := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(t.port)), 500*time.Millisecond); derr != nil {
+		t.rebindListener(ln)
+	} else {
+		_ = probe.Close()
+	}
+	return err
+}
+
+func (t *Tunnel) serveClient(c net.Conn) {
+	_ = c.SetDeadline(time.Now().Add(20 * time.Second))
+	br := bufio.NewReaderSize(c, 4096)
+	peek, err := br.Peek(1)
+	if err != nil {
+		return
+	}
+	switch {
+	case peek[0] == 0x05:
+		t.handleSOCKS5(c, br)
+	case peek[0] >= 'A' && peek[0] <= 'Z':
+		t.handleHTTPConnect(c, br)
+	default:
+		t.stats.badReq.Add(1)
+	}
+}
+
+func (t *Tunnel) dialTunnel(host string, port int) (net.Conn, error) {
+	t.stats.totalConns.Add(1)
+	ctx, cancel := context.WithTimeout(context.Background(), t.dialTimeout)
+	defer cancel()
+	c, err := t.netStack.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	if err != nil {
+		t.stats.failedConns.Add(1)
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) {
+			t.stats.dnsErrors.Add(1)
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
+type byteCounterWriter struct {
+	dst io.Writer
+	ctr *atomic.Int64
+}
+
+func (w byteCounterWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if n > 0 {
+		w.ctr.Add(int64(n))
+	}
+	return n, err
+}
+
+func (t *Tunnel) relay(client net.Conn, clientReader *bufio.Reader, upstream net.Conn) {
+	if !t.trackConn(upstream) {
+		_ = upstream.Close()
+		return
+	}
+	defer t.untrackConn(upstream)
+	defer upstream.Close()
+
+	_ = client.SetDeadline(time.Time{})
+	t.stats.activeConns.Add(1)
+	defer t.stats.activeConns.Add(-1)
+
+	upDone := make(chan struct{})
+	go func() {
+		bp := relayBufPool.Get().(*[]byte)
+		defer relayBufPool.Put(bp)
+		_, _ = io.CopyBuffer(byteCounterWriter{dst: upstream, ctr: &t.stats.txBytes}, clientReader, *bp)
+		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = upstream.Close()
+		}
+		close(upDone)
+	}()
+
+	downBP := relayBufPool.Get().(*[]byte)
+	_, _ = io.CopyBuffer(byteCounterWriter{dst: client, ctr: &t.stats.rxBytes}, upstream, *downBP)
+	relayBufPool.Put(downBP)
+
+	if cw, ok := client.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+
+	timer := time.NewTimer(5 * time.Second)
+	select {
+	case <-upDone:
+		timer.Stop()
+	case <-timer.C:
+	}
+	_ = client.Close()
+	_ = upstream.Close()
+	<-upDone
+}
+
+// ResolveInTunnel resolves a hostname exclusively through the WireGuard tunnel DNS.
+func (t *Tunnel) ResolveInTunnel(host string, timeout time.Duration) (int, time.Duration, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	start := time.Now()
+	addrs, err := t.netStack.LookupContextHost(ctx, host)
+	return len(addrs), time.Since(start), err
+}
+
+// Status returns a privacy-safe metrics snapshot (no keys, endpoints, or hostnames).
+func (t *Tunnel) Status() map[string]any {
+	out := map[string]any{
+		"running":   !t.closed.Load(),
+		"uptimeSec": int64(time.Since(t.started).Seconds()),
+		"active":    t.stats.activeConns.Load(),
+		"total":     t.stats.totalConns.Load(),
+		"failed":    t.stats.failedConns.Load(),
+		"dnsErrors": t.stats.dnsErrors.Load(),
+		"socks":     t.stats.socksConns.Load(),
+		"http":      t.stats.httpConns.Load(),
+		"authFail":  t.stats.authFail.Load(),
+		"badReq":    t.stats.badReq.Load(),
+		"txBytes":   t.stats.txBytes.Load(),
+		"rxBytes":   t.stats.rxBytes.Load(),
+		"rebinds":   t.stats.rebinds.Load(),
+		"relistens": t.stats.relistens.Load(),
+	}
+
+	if ipc, err := t.dev.IpcGet(); err == nil {
+		var handshake, wgRx, wgTx int64
+		for _, line := range strings.Split(ipc, "\n") {
+			k, v, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			n, _ := strconv.ParseInt(v, 10, 64)
+			switch k {
+			case "last_handshake_time_sec":
+				handshake = n
+			case "rx_bytes":
+				wgRx = n
+			case "tx_bytes":
+				wgTx = n
+			}
+		}
+		if handshake > 0 {
+			out["handshakeAgeSec"] = int64(time.Since(time.Unix(handshake, 0)).Seconds())
+		} else {
+			out["handshakeAgeSec"] = int64(-1)
+		}
+		out["wgRxBytes"] = wgRx
+		out["wgTxBytes"] = wgTx
+	}
+	return out
+}

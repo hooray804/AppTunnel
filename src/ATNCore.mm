@@ -1,0 +1,760 @@
+#import "ATNCore.h"
+#import "ATNEngineBridge.h"
+#import "ATNTriggerManager.h"
+
+#import <Network/Network.h>
+#import <Security/Security.h>
+#import <dlfcn.h>
+#import <netinet/in.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#import <stdatomic.h>
+#import <stdlib.h>
+#import <sys/socket.h>
+#import <sys/utsname.h>
+#import <unistd.h>
+
+NSString *const ATNModeWireGuard = @"wireguard";
+NSString *const ATNModeHTTP = @"http";
+NSString *const ATNModeHTTPS = @"https";
+NSString *const ATNModeSOCKS5 = @"socks5";
+NSString *const ATNVersionString = @"1.0.0";
+
+static NSString *const kPrefsKey = @"ATN.Settings.v1";
+static NSString *const kVaultService = @"com.apptunnel.vault";
+static NSString *const kVaultWGAccount = @"wg-conf";
+static NSString *const kVaultProxyPassAccount = @"proxy-pass";
+
+#pragma mark - Runtime State
+
+static atomic_int gState = ATNTunnelStateOff;
+static BOOL gActive = NO;
+static BOOL gStrictFailClosed = YES;
+static BOOL gBypassLAN = YES;
+static BOOL gWebViewProxy = YES;
+static BOOL gBlockTraffic = NO;
+
+static NSString *gActiveMode = @"";
+static int gLocalPort = -1;
+static int gReservedFD = -1;
+static char gLocalUser[33];
+static char gLocalPass[33];
+
+static char gExtHost[256];
+static char gExtPort[8];
+static char *gExtUser = NULL;
+static char *gExtPass = NULL;
+
+static dispatch_queue_t gSerialQueue;
+
+static atomic_uint gSessionsHooked;
+static atomic_uint gConfigsHooked;
+static atomic_uint gWebViewsHooked;
+static atomic_uint gBlockedRequests;
+static atomic_uint gRebindCount;
+
+#pragma mark - Preferences
+
+static NSDictionary *LoadPrefs(void) {
+    NSDictionary *d = [NSUserDefaults.standardUserDefaults dictionaryForKey:kPrefsKey];
+    return [d isKindOfClass:NSDictionary.class] ? d : @{};
+}
+
+static void SavePref(NSString *key, id value) {
+    NSMutableDictionary *d = [LoadPrefs() mutableCopy];
+    d[key] = value;
+    [NSUserDefaults.standardUserDefaults setObject:d forKey:kPrefsKey];
+}
+
+static BOOL BoolPref(NSString *key, BOOL defaultVal) {
+    id v = LoadPrefs()[key];
+    return v != nil ? [v boolValue] : defaultVal;
+}
+
+BOOL ATNSettingEnabled(void) { return BoolPref(@"enabled", NO); }
+void ATNSetSettingEnabled(BOOL enabled) { SavePref(@"enabled", @(enabled)); }
+
+BOOL ATNSettingWebViewProxy(void) { return BoolPref(@"webViewProxy", YES); }
+void ATNSetSettingWebViewProxy(BOOL enabled) { SavePref(@"webViewProxy", @(enabled)); }
+
+BOOL ATNSettingBypassLAN(void) { return BoolPref(@"bypassLAN", YES); }
+void ATNSetSettingBypassLAN(BOOL enabled) { SavePref(@"bypassLAN", @(enabled)); }
+
+BOOL ATNSettingStrictFailClosed(void) { return BoolPref(@"strictFailClosed", YES); }
+void ATNSetSettingStrictFailClosed(BOOL enabled) { SavePref(@"strictFailClosed", @(enabled)); }
+
+BOOL ATNSettingFloatingButton(void) { return BoolPref(@"floatingButton", NO); }
+void ATNSetSettingFloatingButton(BOOL enabled) {
+    SavePref(@"floatingButton", @(enabled));
+    ATNTriggerSetFloatingVisible(enabled);
+}
+
+NSString *ATNSettingMode(void) {
+    NSString *m = LoadPrefs()[@"mode"];
+    if ([m isEqualToString:ATNModeHTTP] || [m isEqualToString:ATNModeHTTPS] || [m isEqualToString:ATNModeSOCKS5]) {
+        return m;
+    }
+    return ATNModeWireGuard;
+}
+
+NSDictionary<NSString *, NSString *> *ATNSettingProxyServer(void) {
+    NSDictionary *d = LoadPrefs();
+    NSString *host = [d[@"host"] isKindOfClass:NSString.class] ? d[@"host"] : @"";
+    NSString *port = [d[@"port"] isKindOfClass:NSString.class] ? d[@"port"] : @"";
+    NSString *user = [d[@"username"] isKindOfClass:NSString.class] ? d[@"username"] : @"";
+    return @{@"host": host, @"port": port, @"username": user};
+}
+
+BOOL ATNIsActiveThisLaunch(void) { return gActive; }
+NSString *ATNActiveMode(void) { return gActive ? gActiveMode : @""; }
+ATNTunnelState ATNCurrentState(void) { return (ATNTunnelState)atomic_load(&gState); }
+
+#pragma mark - Dynamic iOS 17+ Network.framework Proxy Symbols
+
+typedef void *(*ATNCreateSOCKS5Fn)(void *endpoint);
+typedef void *(*ATNCreateHTTPConnectFn)(void *endpoint, void *tlsOptions);
+typedef void (*ATNSetUserPassFn)(void *config, const char *user, const char *pass);
+typedef void (*ATNSetFailoverFn)(void *config, bool allowed);
+typedef void (*ATNAddExcludedDomainFn)(void *config, const char *domain);
+
+static ATNCreateSOCKS5Fn fnCreateSOCKS5 = NULL;
+static ATNCreateHTTPConnectFn fnCreateHTTPConnect = NULL;
+static ATNSetUserPassFn fnSetUserPass = NULL;
+static ATNSetFailoverFn fnSetFailover = NULL;
+static ATNAddExcludedDomainFn fnAddExcludedDomain = NULL;
+static SEL selSetProxyConfigs = NULL;
+
+BOOL ATNIsSupportedOS(void) {
+    static BOOL ok = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSOperatingSystemVersion minVer = {17, 0, 0};
+        if ([NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:minVer]) {
+            dlopen("/System/Library/Frameworks/Network.framework/Network", RTLD_LAZY);
+            fnCreateSOCKS5 = (ATNCreateSOCKS5Fn)dlsym(RTLD_DEFAULT, "nw_proxy_config_create_socksv5");
+            fnCreateHTTPConnect = (ATNCreateHTTPConnectFn)dlsym(RTLD_DEFAULT, "nw_proxy_config_create_http_connect");
+            fnSetUserPass = (ATNSetUserPassFn)dlsym(RTLD_DEFAULT, "nw_proxy_config_set_username_and_password");
+            fnSetFailover = (ATNSetFailoverFn)dlsym(RTLD_DEFAULT, "nw_proxy_config_set_failover_allowed");
+            fnAddExcludedDomain = (ATNAddExcludedDomainFn)dlsym(RTLD_DEFAULT, "nw_proxy_config_add_excluded_domain");
+            selSetProxyConfigs = NSSelectorFromString(@"setProxyConfigurations:");
+            ok = fnCreateSOCKS5 && fnCreateHTTPConnect && fnSetUserPass && fnSetFailover &&
+                 [NSURLSessionConfiguration instancesRespondToSelector:selSetProxyConfigs];
+        }
+    });
+    return ok;
+}
+
+#pragma mark - Keychain Vault
+
+static NSMutableDictionary *VaultQuery(NSString *account) {
+    return [@{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: kVaultService,
+        (__bridge id)kSecAttrAccount: account,
+    } mutableCopy];
+}
+
+static OSStatus VaultWrite(NSString *account, NSData *data) {
+    NSMutableDictionary *q = VaultQuery(account);
+    NSDictionary *attrs = @{
+        (__bridge id)kSecValueData: data,
+        (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+    };
+    OSStatus st = SecItemUpdate((__bridge CFDictionaryRef)q, (__bridge CFDictionaryRef)attrs);
+    if (st == errSecItemNotFound) {
+        [q addEntriesFromDictionary:attrs];
+        st = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+    }
+    return st;
+}
+
+static NSString *VaultReadString(NSString *account, OSStatus *outStatus) {
+    NSMutableDictionary *q = VaultQuery(account);
+    q[(__bridge id)kSecReturnData] = @YES;
+    q[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+    CFTypeRef ref = NULL;
+    OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &ref);
+    if (outStatus) *outStatus = st;
+    if (st != errSecSuccess || !ref) return nil;
+    NSData *data = CFBridgingRelease(ref);
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+
+BOOL ATNHasStoredProxyPassword(void) {
+    return VaultReadString(kVaultProxyPassAccount, NULL).length > 0;
+}
+
+BOOL ATNHasStoredWGConfig(void) {
+    return VaultReadString(kVaultWGAccount, NULL).length > 0;
+}
+
+static NSDictionary *ParseGoJSON(char *raw) {
+    if (!raw) return nil;
+    NSData *data = [NSData dataWithBytes:raw length:strlen(raw)];
+    ATN_FreeString(raw);
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    return [obj isKindOfClass:NSDictionary.class] ? obj : nil;
+}
+
+NSDictionary *ATNInspectWGConfig(NSString *confText, NSString **errorOut) {
+    if (!confText.length) {
+        if (errorOut) *errorOut = @"설정이 비어 있습니다.";
+        return nil;
+    }
+    NSDictionary *res = ParseGoJSON(ATN_ValidateConfig((char *)confText.UTF8String));
+    if (![res[@"ok"] boolValue]) {
+        if (errorOut) *errorOut = [res[@"error"] isKindOfClass:NSString.class] ? res[@"error"] : @"유효하지 않은 .conf 파일입니다.";
+        return nil;
+    }
+    return res;
+}
+
+BOOL ATNImportWGConfig(NSString *confText, NSString **errorOut) {
+    if (!ATNInspectWGConfig(confText, errorOut)) return NO;
+    OSStatus st = VaultWrite(kVaultWGAccount, [confText dataUsingEncoding:NSUTF8StringEncoding]);
+    if (st != errSecSuccess) {
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"키체인 저장 오류 (%d)", (int)st];
+        return NO;
+    }
+    return YES;
+}
+
+BOOL ATNDeleteWGConfig(NSString **errorOut) {
+    OSStatus st = SecItemDelete((__bridge CFDictionaryRef)VaultQuery(kVaultWGAccount));
+    if (st != errSecSuccess && st != errSecItemNotFound) {
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"키체인 삭제 오류 (%d)", (int)st];
+        return NO;
+    }
+    if ([ATNSettingMode() isEqualToString:ATNModeWireGuard]) {
+        ATNSetSettingEnabled(NO);
+    }
+    return YES;
+}
+
+NSDictionary *ATNStoredWGConfigSummary(void) {
+    NSString *raw = VaultReadString(kVaultWGAccount, NULL);
+    return raw.length ? ATNInspectWGConfig(raw, NULL) : nil;
+}
+
+static BOOL ValidateProxyServer(NSString *mode, NSString *host, NSString *port, NSString *user, NSString **errorOut) {
+    NSCharacterSet *allowedHost = [NSCharacterSet characterSetWithCharactersInString:
+        @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:"];
+    if (!([mode isEqualToString:ATNModeHTTP] || [mode isEqualToString:ATNModeHTTPS] || [mode isEqualToString:ATNModeSOCKS5])) {
+        if (errorOut) *errorOut = @"지원하지 않는 프록시 모드입니다.";
+        return NO;
+    }
+    if (!host.length || host.length > 253 || [host rangeOfCharacterFromSet:allowedHost.invertedSet].location != NSNotFound) {
+        if (errorOut) *errorOut = @"서버 주소는 프로토콜(http://) 없이 도메인 또는 IP만 입력하세요.";
+        return NO;
+    }
+    if (!port.length || port.length > 5 ||
+        [port rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound ||
+        port.integerValue < 1 || port.integerValue > 65535) {
+        if (errorOut) *errorOut = @"포트는 1~65535 사이의 숫자여야 합니다.";
+        return NO;
+    }
+    if (user.length > 255 || [user rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet].location != NSNotFound) {
+        if (errorOut) *errorOut = @"사용자 이름 형식이 올바르지 않습니다.";
+        return NO;
+    }
+    return YES;
+}
+
+BOOL ATNSaveConnectionSettings(NSString *mode,
+                               NSString *host,
+                               NSString *port,
+                               NSString *username,
+                               NSString *password,
+                               NSString **errorOut) {
+    if ([mode isEqualToString:ATNModeWireGuard]) {
+        if (!ATNHasStoredWGConfig()) {
+            if (errorOut) *errorOut = @"먼저 WireGuard .conf 프로필을 가져오세요.";
+            return NO;
+        }
+        SavePref(@"mode", ATNModeWireGuard);
+        return YES;
+    }
+    NSString *h = [host stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    NSString *p = [port stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    NSString *u = username ?: @"";
+    if (!ValidateProxyServer(mode, h, p, u, errorOut)) return NO;
+
+    if (password != nil) {
+        OSStatus st = password.length
+            ? VaultWrite(kVaultProxyPassAccount, [password dataUsingEncoding:NSUTF8StringEncoding])
+            : SecItemDelete((__bridge CFDictionaryRef)VaultQuery(kVaultProxyPassAccount));
+        if (st != errSecSuccess && st != errSecItemNotFound) {
+            if (errorOut) *errorOut = [NSString stringWithFormat:@"키체인 저장 오류 (%d)", (int)st];
+            return NO;
+        }
+    }
+
+    NSMutableDictionary *d = [LoadPrefs() mutableCopy];
+    d[@"mode"] = mode;
+    d[@"host"] = h;
+    d[@"port"] = p;
+    d[@"username"] = u;
+    [NSUserDefaults.standardUserDefaults setObject:d forKey:kPrefsKey];
+    return YES;
+}
+
+#pragma mark - Fail-Closed URLProtocol & Immutable Proxy Config
+
+@interface ATNBlockProtocol : NSURLProtocol
+@end
+
+@implementation ATNBlockProtocol
++ (BOOL)canInitWithRequest:(NSURLRequest *)request {
+    NSString *scheme = request.URL.scheme.lowercaseString;
+    return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"] ||
+           [scheme isEqualToString:@"ws"] || [scheme isEqualToString:@"wss"];
+}
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request { return request; }
+- (void)startLoading {
+    atomic_fetch_add(&gBlockedRequests, 1);
+    NSError *err = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil];
+    [self.client URLProtocol:self didFailWithError:err];
+}
+- (void)stopLoading {}
+@end
+
+static id CachedProxyConfig(void) {
+    static id cached = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (gBlockTraffic) return;
+        id proxy = nil;
+        if ([gActiveMode isEqualToString:ATNModeWireGuard]) {
+            char portBuf[8];
+            snprintf(portBuf, sizeof(portBuf), "%d", gLocalPort);
+            nw_endpoint_t ep = nw_endpoint_create_host("127.0.0.1", portBuf);
+            proxy = ep ? (__bridge_transfer id)fnCreateSOCKS5((__bridge void *)ep) : nil;
+            if (proxy) fnSetUserPass((__bridge void *)proxy, gLocalUser, gLocalPass);
+        } else {
+            nw_endpoint_t ep = nw_endpoint_create_host(gExtHost, gExtPort);
+            if (!ep) return;
+            if ([gActiveMode isEqualToString:ATNModeSOCKS5]) {
+                proxy = (__bridge_transfer id)fnCreateSOCKS5((__bridge void *)ep);
+            } else {
+                nw_protocol_options_t tls = [gActiveMode isEqualToString:ATNModeHTTPS] ? nw_tls_create_options() : nil;
+                proxy = (__bridge_transfer id)fnCreateHTTPConnect((__bridge void *)ep, (__bridge void *)tls);
+            }
+            if (proxy && gExtUser) fnSetUserPass((__bridge void *)proxy, gExtUser, gExtPass ?: "");
+        }
+        if (proxy) {
+            fnSetFailover((__bridge void *)proxy, !gStrictFailClosed);
+            if (gBypassLAN && fnAddExcludedDomain) {
+                static const char *kLocalDomains[] = {
+                    "localhost", "local", "127.0.0.1", "::1", "home.arpa"
+                };
+                for (size_t i = 0; i < sizeof(kLocalDomains) / sizeof(kLocalDomains[0]); i++) {
+                    fnAddExcludedDomain((__bridge void *)proxy, kLocalDomains[i]);
+                }
+            }
+            cached = proxy;
+        }
+    });
+    return cached;
+}
+
+static void ApplyProxyToConfig(NSURLSessionConfiguration *config) {
+    if (!gActive || ![config isKindOfClass:NSURLSessionConfiguration.class]) return;
+    @try {
+        id proxy = CachedProxyConfig();
+        if (!proxy) {
+            if (gStrictFailClosed) {
+                NSArray *existing = config.protocolClasses ?: @[];
+                if (![existing containsObject:ATNBlockProtocol.class]) {
+                    config.protocolClasses = [@[ATNBlockProtocol.class] arrayByAddingObjectsFromArray:existing];
+                }
+            }
+            return;
+        }
+        config.connectionProxyDictionary = nil;
+        ((void (*)(id, SEL, id))objc_msgSend)(config, selSetProxyConfigs, @[proxy]);
+        atomic_fetch_add(&gConfigsHooked, 1);
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+}
+
+static void ApplyProxyToWebDataStore(id dataStore) {
+    if (!gActive || !gWebViewProxy || !dataStore) return;
+    if (![dataStore respondsToSelector:selSetProxyConfigs]) return;
+    @try {
+        id proxy = CachedProxyConfig();
+        if (proxy) {
+            ((void (*)(id, SEL, id))objc_msgSend)(dataStore, selSetProxyConfigs, @[proxy]);
+            atomic_fetch_add(&gWebViewsHooked, 1);
+        }
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+}
+
+#pragma mark - Objective-C Runtime Swizzling (Zero Jailbreak Dependencies)
+
+static IMP ReplaceIMP(Class cls, SEL sel, IMP replacement) {
+    if (!cls) return NULL;
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return NULL;
+    IMP orig = method_getImplementation(m);
+    if (!class_addMethod(cls, sel, replacement, method_getTypeEncoding(m))) {
+        orig = method_setImplementation(class_getInstanceMethod(cls, sel), replacement);
+    }
+    return orig;
+}
+
+static id (*origDefaultConfig)(id, SEL);
+static id (*origEphemeralConfig)(id, SEL);
+static id (*origBackgroundConfig)(id, SEL, id);
+static id (*origSessionWithConfig)(id, SEL, id);
+static id (*origSessionWithDelegate)(id, SEL, id, id, id);
+static id (*origSharedSession)(id, SEL);
+static void (*origSetHTTP3)(id, SEL, BOOL);
+static id (*origWKDefaultStore)(id, SEL);
+static id (*origWKNonPersistentStore)(id, SEL);
+
+static id HookDefaultConfig(id self, SEL _cmd) {
+    NSURLSessionConfiguration *c = origDefaultConfig(self, _cmd);
+    ApplyProxyToConfig(c);
+    return c;
+}
+static id HookEphemeralConfig(id self, SEL _cmd) {
+    NSURLSessionConfiguration *c = origEphemeralConfig(self, _cmd);
+    ApplyProxyToConfig(c);
+    return c;
+}
+static id HookBackgroundConfig(id self, SEL _cmd, id identifier) {
+    NSURLSessionConfiguration *c = origBackgroundConfig(self, _cmd, identifier);
+    ApplyProxyToConfig(c);
+    return c;
+}
+static id HookSessionWithConfig(id self, SEL _cmd, NSURLSessionConfiguration *config) {
+    NSURLSessionConfiguration *copy = config ? [config copy] : [NSURLSessionConfiguration defaultSessionConfiguration];
+    ApplyProxyToConfig(copy);
+    atomic_fetch_add(&gSessionsHooked, 1);
+    return origSessionWithConfig(self, _cmd, copy);
+}
+static id HookSessionWithDelegate(id self, SEL _cmd, NSURLSessionConfiguration *config, id delegate, id queue) {
+    NSURLSessionConfiguration *copy = config ? [config copy] : [NSURLSessionConfiguration defaultSessionConfiguration];
+    ApplyProxyToConfig(copy);
+    atomic_fetch_add(&gSessionsHooked, 1);
+    return origSessionWithDelegate(self, _cmd, copy, delegate, queue);
+}
+static id HookSharedSession(id self, SEL _cmd) {
+    static NSURLSession *shared = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        shared = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration]];
+    });
+    return shared;
+}
+static void HookSetHTTP3(id self, SEL _cmd, BOOL flag) {
+    (void)flag;
+    origSetHTTP3(self, _cmd, NO);
+}
+static id HookWKDefaultStore(id self, SEL _cmd) {
+    id store = origWKDefaultStore(self, _cmd);
+    ApplyProxyToWebDataStore(store);
+    return store;
+}
+static id HookWKNonPersistentStore(id self, SEL _cmd) {
+    id store = origWKNonPersistentStore(self, _cmd);
+    ApplyProxyToWebDataStore(store);
+    return store;
+}
+
+static void InstallNetworkHooks(void) {
+    Class cfgMeta = object_getClass(NSURLSessionConfiguration.class);
+    Class sesMeta = object_getClass(NSURLSession.class);
+
+    origDefaultConfig = (id (*)(id, SEL))ReplaceIMP(cfgMeta, @selector(defaultSessionConfiguration), (IMP)HookDefaultConfig);
+    origEphemeralConfig = (id (*)(id, SEL))ReplaceIMP(cfgMeta, @selector(ephemeralSessionConfiguration), (IMP)HookEphemeralConfig);
+    origBackgroundConfig = (id (*)(id, SEL, id))ReplaceIMP(cfgMeta, @selector(backgroundSessionConfigurationWithIdentifier:), (IMP)HookBackgroundConfig);
+    origSessionWithConfig = (id (*)(id, SEL, id))ReplaceIMP(sesMeta, @selector(sessionWithConfiguration:), (IMP)HookSessionWithConfig);
+    origSessionWithDelegate = (id (*)(id, SEL, id, id, id))ReplaceIMP(sesMeta, @selector(sessionWithConfiguration:delegate:delegateQueue:), (IMP)HookSessionWithDelegate);
+    origSharedSession = (id (*)(id, SEL))ReplaceIMP(sesMeta, @selector(sharedSession), (IMP)HookSharedSession);
+
+    if (gStrictFailClosed) {
+        SEL setHTTP3 = NSSelectorFromString(@"setAssumesHTTP3Capable:");
+        if ([NSMutableURLRequest instancesRespondToSelector:setHTTP3]) {
+            origSetHTTP3 = (void (*)(id, SEL, BOOL))ReplaceIMP(NSMutableURLRequest.class, setHTTP3, (IMP)HookSetHTTP3);
+        }
+    }
+
+    // Hook WKWebsiteDataStore dynamically if WebKit is present (no hard link to WebKit).
+    if (gWebViewProxy) {
+        Class wkStore = NSClassFromString(@"WKWebsiteDataStore");
+        if (wkStore) {
+            Class wkMeta = object_getClass(wkStore);
+            SEL defSel = NSSelectorFromString(@"defaultDataStore");
+            SEL nonPersSel = NSSelectorFromString(@"nonPersistentDataStore");
+            origWKDefaultStore = (id (*)(id, SEL))ReplaceIMP(wkMeta, defSel, (IMP)HookWKDefaultStore);
+            origWKNonPersistentStore = (id (*)(id, SEL))ReplaceIMP(wkMeta, nonPersSel, (IMP)HookWKNonPersistentStore);
+        }
+    }
+}
+
+#pragma mark - Engine Lifecycle
+
+static BOOL ReserveLoopbackSocket(void) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return NO;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sin = {};
+    sin.sin_len = sizeof(sin);
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof(sin);
+    if (bind(fd, (struct sockaddr *)&sin, sizeof(sin)) != 0 ||
+        listen(fd, 256) != 0 ||
+        getsockname(fd, (struct sockaddr *)&sin, &len) != 0) {
+        close(fd);
+        return NO;
+    }
+    gReservedFD = fd;
+    gLocalPort = ntohs(sin.sin_port);
+    return YES;
+}
+
+static void FillRandomHex(char out[33]) {
+    uint8_t bytes[16];
+    if (SecRandomCopyBytes(kSecRandomDefault, sizeof(bytes), bytes) != errSecSuccess) {
+        arc4random_buf(bytes, sizeof(bytes));
+    }
+    for (int i = 0; i < 16; i++) {
+        snprintf(out + i * 2, 3, "%02x", bytes[i]);
+    }
+}
+
+static void StartWGEngineAsync(void) {
+    dispatch_async(gSerialQueue, ^{
+        ATNTunnelState st = ATNCurrentState();
+        if (st == ATNTunnelStateRunning || st == ATNTunnelStateFailed) return;
+        OSStatus vaultSt = errSecSuccess;
+        NSString *conf = VaultReadString(kVaultWGAccount, &vaultSt);
+        if (!conf.length) {
+            atomic_store(&gState, ATNTunnelStateWaitingVault);
+            return;
+        }
+        atomic_store(&gState, ATNTunnelStateStarting);
+        int fd = gReservedFD;
+        gReservedFD = -1;
+        int port = ATN_StartTunnel((char *)conf.UTF8String, gLocalUser, gLocalPass, fd, gLocalPort);
+        atomic_store(&gState, port == gLocalPort ? ATNTunnelStateRunning : ATNTunnelStateFailed);
+    });
+}
+
+void ATNRequestRebind(BOOL manual) {
+    if (!gActive || ![gActiveMode isEqualToString:ATNModeWireGuard]) return;
+    dispatch_async(gSerialQueue, ^{
+        static CFAbsoluteTime lastAt = 0;
+        ATNTunnelState st = ATNCurrentState();
+        if (st == ATNTunnelStateWaitingVault) {
+            StartWGEngineAsync();
+            return;
+        }
+        if (st == ATNTunnelStateRunning) {
+            CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+            if (!manual && lastAt > 0 && (now - lastAt) < 2.0) return;
+            lastAt = now;
+            ATN_Rebind();
+            atomic_fetch_add(&gRebindCount, 1);
+        }
+    });
+}
+
+static void ObserveAppLifecycle(void) {
+    static CFAbsoluteTime bgAt = 0;
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserverForName:@"UIApplicationDidEnterBackgroundNotification" object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n;
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        dispatch_async(gSerialQueue, ^{ bgAt = now; });
+    }];
+    [nc addObserverForName:@"UIApplicationWillEnterForegroundNotification" object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n;
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        dispatch_async(gSerialQueue, ^{
+            BOOL shouldRebind = bgAt > 0 && (now - bgAt) > 15.0;
+            bgAt = 0;
+            if (shouldRebind) ATNRequestRebind(NO);
+        });
+    }];
+    for (NSString *name in @[@"UIApplicationDidBecomeActiveNotification", @"UIApplicationProtectedDataDidBecomeAvailable"]) {
+        [nc addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
+            if (ATNCurrentState() == ATNTunnelStateWaitingVault) ATNRequestRebind(NO);
+        }];
+    }
+
+    static nw_path_monitor_t mon = nil;
+    static NSString *lastSig = nil;
+    mon = nw_path_monitor_create();
+    nw_path_monitor_set_queue(mon, gSerialQueue);
+    nw_path_monitor_set_update_handler(mon, ^(nw_path_t path) {
+        NSString *sig = [NSString stringWithFormat:@"%d-%d-%d-%d",
+            (int)nw_path_get_status(path),
+            nw_path_uses_interface_type(path, nw_interface_type_wifi),
+            nw_path_uses_interface_type(path, nw_interface_type_cellular),
+            nw_path_uses_interface_type(path, nw_interface_type_wired)];
+        if (lastSig && ![sig isEqualToString:lastSig] && nw_path_get_status(path) == nw_path_status_satisfied) {
+            ATNRequestRebind(NO);
+        }
+        lastSig = sig;
+    });
+    nw_path_monitor_start(mon);
+}
+
+static void StartExternalProxyMode(void) {
+    gActive = YES;
+    NSDictionary *srv = ATNSettingProxyServer();
+    NSString *host = srv[@"host"], *port = srv[@"port"], *user = srv[@"username"], *pass = nil;
+    if (!ValidateProxyServer(gActiveMode, host, port, user, NULL)) {
+        gBlockTraffic = YES;
+    }
+    if (!gBlockTraffic && user.length) {
+        OSStatus st = errSecSuccess;
+        pass = VaultReadString(kVaultProxyPassAccount, &st);
+        if (st != errSecSuccess && st != errSecItemNotFound) gBlockTraffic = YES;
+    }
+    if (!gBlockTraffic) {
+        strlcpy(gExtHost, host.UTF8String, sizeof(gExtHost));
+        strlcpy(gExtPort, port.UTF8String, sizeof(gExtPort));
+        if (user.length) {
+            gExtUser = strdup(user.UTF8String);
+            gExtPass = strdup((pass ?: @"").UTF8String);
+        }
+    }
+    atomic_store(&gState, gBlockTraffic ? ATNTunnelStateBlocked : ATNTunnelStateExternalProxy);
+    InstallNetworkHooks();
+}
+
+#pragma mark - Diagnostics & Counters
+
+NSDictionary *ATNEngineStatus(void) {
+    if (!gActive || ![gActiveMode isEqualToString:ATNModeWireGuard]) return @{@"running": @NO};
+    return ParseGoJSON(ATN_GetStatus()) ?: @{@"running": @NO};
+}
+
+NSDictionary *ATNHookCounters(void) {
+    return @{
+        @"configs": @(atomic_load(&gConfigsHooked)),
+        @"sessions": @(atomic_load(&gSessionsHooked)),
+        @"webviews": @(atomic_load(&gWebViewsHooked)),
+        @"blocked": @(atomic_load(&gBlockedRequests)),
+        @"rebinds": @(atomic_load(&gRebindCount)),
+    };
+}
+
+NSURLSession *ATNCreateDiagnosticSession(void) {
+    if (!gActive) return nil;
+    NSURLSessionConfiguration *c = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    c.timeoutIntervalForRequest = 15;
+    c.timeoutIntervalForResource = 25;
+    c.URLCache = nil;
+    c.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    ApplyProxyToConfig(c);
+    return [NSURLSession sessionWithConfiguration:c delegate:nil delegateQueue:nil];
+}
+
+void ATNResolveInTunnel(NSString *host, void (^completion)(NSDictionary *result)) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *res = (gActive && [gActiveMode isEqualToString:ATNModeWireGuard])
+            ? ParseGoJSON(ATN_ResolveDNS((char *)host.UTF8String))
+            : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(res ?: @{@"ok": @NO, @"error": @"tunnel inactive"});
+        });
+    });
+}
+
+NSString *ATNBuildDiagnosticsReport(NSDictionary<NSString *, NSString *> *extraChecks) {
+    struct utsname u = {};
+    uname(&u);
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier ?: @"?";
+    NSString *appVer = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
+
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    [lines addObject:[NSString stringWithFormat:@"AppTunnel Diagnostics v%@", ATNVersionString]];
+    [lines addObject:[NSString stringWithFormat:@"Host App: %@ (%@) | %@ | %s",
+        bundleID, appVer, NSProcessInfo.processInfo.operatingSystemVersionString, u.machine]];
+    [lines addObject:[NSString stringWithFormat:@"Enabled: %@ | Active: %@ | Mode: %@",
+        ATNSettingEnabled() ? @"yes" : @"no", gActive ? @"yes" : @"no", gActive ? gActiveMode : ATNSettingMode()]];
+    [lines addObject:[NSString stringWithFormat:@"Compat: WebView=%@ LANBypass=%@ Strict=%@",
+        ATNSettingWebViewProxy() ? @"on" : @"off",
+        ATNSettingBypassLAN() ? @"on" : @"off",
+        ATNSettingStrictFailClosed() ? @"on" : @"off"]];
+
+    NSDictionary *st = ATNEngineStatus();
+    if ([st[@"running"] boolValue]) {
+        [lines addObject:[NSString stringWithFormat:@"WireGuard: handshake %@s ago | wgRx %@ B | wgTx %@ B | uptime %@s",
+            st[@"handshakeAgeSec"] ?: @-1, st[@"wgRxBytes"] ?: @0, st[@"wgTxBytes"] ?: @0, st[@"uptimeSec"] ?: @0]];
+        [lines addObject:[NSString stringWithFormat:@"Proxy: active %@ total %@ failed %@ dnsErr %@ | socks %@ http %@",
+            st[@"active"] ?: @0, st[@"total"] ?: @0, st[@"failed"] ?: @0, st[@"dnsErrors"] ?: @0,
+            st[@"socks"] ?: @0, st[@"http"] ?: @0]];
+    }
+
+    NSDictionary *c = ATNHookCounters();
+    [lines addObject:[NSString stringWithFormat:@"Hooks: configs %@ | sessions %@ | webviews %@ | blocked %@ | rebinds %@",
+        c[@"configs"], c[@"sessions"], c[@"webviews"], c[@"blocked"], c[@"rebinds"]]];
+
+    for (NSString *k in [extraChecks.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        [lines addObject:[NSString stringWithFormat:@"Check.%@: %@", k, extraChecks[k]]];
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+#pragma mark - Constructor Entrypoint
+
+__attribute__((constructor))
+static void ATNEntryPoint(void) {
+    @autoreleasepool {
+        // Never activate inside iOS App Extensions (.appex: Share Sheet, Widgets, Keyboards).
+        if ([NSBundle.mainBundle.bundlePath hasSuffix:@".appex"]) return;
+
+        gSerialQueue = dispatch_queue_create("com.apptunnel.serial", DISPATCH_QUEUE_SERIAL);
+        ATNTriggerInstall();
+
+        if (!ATNSettingEnabled()) return;
+        if (!ATNIsSupportedOS()) {
+            atomic_store(&gState, ATNTunnelStateUnsupportedOS);
+            return;
+        }
+
+        gStrictFailClosed = ATNSettingStrictFailClosed();
+        gBypassLAN = ATNSettingBypassLAN();
+        gWebViewProxy = ATNSettingWebViewProxy();
+        gActiveMode = ATNSettingMode();
+
+        if (![gActiveMode isEqualToString:ATNModeWireGuard]) {
+            StartExternalProxyMode();
+            return;
+        }
+
+        FillRandomHex(gLocalUser);
+        FillRandomHex(gLocalPass);
+        if (!ReserveLoopbackSocket()) {
+            gLocalPort = 1;
+        }
+        gActive = YES;
+        atomic_store(&gState, ATNTunnelStateStarting);
+        InstallNetworkHooks();
+
+        // Expose authenticated local HTTP CONNECT proxy for embedded C libraries (curl/FFmpeg).
+        char envProxy[128];
+        snprintf(envProxy, sizeof(envProxy), "http://%s:%s@127.0.0.1:%d", gLocalUser, gLocalPass, gLocalPort);
+        setenv("http_proxy", envProxy, 1);
+        setenv("https_proxy", envProxy, 1);
+        if (gBypassLAN) {
+            setenv("no_proxy", "localhost,127.0.0.1,::1,.local", 1);
+        } else {
+            unsetenv("no_proxy");
+        }
+
+        ObserveAppLifecycle();
+        StartWGEngineAsync();
+    }
+}

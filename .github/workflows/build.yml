@@ -1,0 +1,146 @@
+name: Build AppTunnel
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  go-tests:
+    name: Go Engine Verification & Unit Tests
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: engine
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: engine/go.mod
+          cache-dependency-path: engine/go.sum
+
+      - name: Verify Go modules
+        run: go mod verify
+
+      - name: Check formatting
+        run: |
+          UNFMT=$(gofmt -l .)
+          if [ -n "$UNFMT" ]; then
+            echo "Unformatted Go files:"
+            echo "$UNFMT"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests with race detector
+        run: go test -race -v ./...
+
+  build-dylib:
+    name: Build Sideload AppTunnel.dylib (arm64)
+    runs-on: ubuntu-24.04
+    needs: go-tests
+    env:
+      THEOS: ${{ github.workspace }}/.theos
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: engine/go.mod
+          cache-dependency-path: engine/go.sum
+
+      - name: Cache Theos toolchain
+        uses: actions/cache@v4
+        id: theos-cache
+        with:
+          path: ${{ env.THEOS }}
+          key: roothide-theos-${{ runner.os }}-v1
+
+      - name: Install Theos (roothide Linux toolchain + iOS SDK)
+        if: steps.theos-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fakeroot ldid perl unzip curl
+          bash -c "$(curl -fsSL https://raw.githubusercontent.com/roothide/theos/master/bin/install-theos)"
+
+      - name: Ensure ranlib symlink for Go c-archive cross-build
+        run: |
+          TOOLCHAIN_BIN="$THEOS/toolchain/linux/iphone/bin"
+          if [ ! -e "$TOOLCHAIN_BIN/aarch64-apple-darwin14-ranlib" ]; then
+            if [ -x "$TOOLCHAIN_BIN/ranlib" ]; then
+              ln -sf "$TOOLCHAIN_BIN/ranlib" "$TOOLCHAIN_BIN/aarch64-apple-darwin14-ranlib"
+            elif [ -x "$TOOLCHAIN_BIN/llvm-ranlib" ]; then
+              ln -sf "$TOOLCHAIN_BIN/llvm-ranlib" "$TOOLCHAIN_BIN/aarch64-apple-darwin14-ranlib"
+            fi
+          fi
+          ls -la "$TOOLCHAIN_BIN" | grep ranlib || true
+
+      - name: Build Go WireGuard static engine (libapptunnel_engine.a)
+        run: bash engine/build-engine.sh
+
+      - name: Build AppTunnel.dylib
+        run: |
+          make FINALPACKAGE=1
+          mkdir -p dist
+          cp .theos/obj/AppTunnel.dylib dist/AppTunnel.dylib
+          ls -lh dist/AppTunnel.dylib
+
+      - name: Verify dylib linkage & symbols
+        run: |
+          TOOLCHAIN_BIN="$THEOS/toolchain/linux/iphone/bin"
+          OBJDUMP=""
+          for candidate in "$TOOLCHAIN_BIN/llvm-objdump" "$TOOLCHAIN_BIN/otool" "$(command -v llvm-objdump || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              OBJDUMP="$candidate"
+              break
+            fi
+          done
+
+          if [ -n "$OBJDUMP" ]; then
+            echo "Inspecting Mach-O load commands with $OBJDUMP"
+            if [[ "$OBJDUMP" == *otool ]]; then
+              LOADS=$("$OBJDUMP" -L dist/AppTunnel.dylib)
+            else
+              LOADS=$("$OBJDUMP" --macho --dylibs-used --dylib-id dist/AppTunnel.dylib)
+            fi
+            echo "$LOADS"
+
+            if echo "$LOADS" | grep -Eqi "CydiaSubstrate|MobileSubstrate|ElleKit|libsubstrate"; then
+              echo "ERROR: Jailbreak substrate linkage detected!"
+              exit 1
+            fi
+            if ! echo "$LOADS" | grep -q "@rpath/AppTunnel.dylib"; then
+              echo "ERROR: Expected install_name @rpath/AppTunnel.dylib not found!"
+              exit 1
+            fi
+            if ! echo "$LOADS" | grep -q "Network.framework"; then
+              echo "ERROR: Network.framework not linked!"
+              exit 1
+            fi
+            if ! echo "$LOADS" | grep -q "Security.framework"; then
+              echo "ERROR: Security.framework not linked!"
+              exit 1
+            fi
+          fi
+
+          if ! strings dist/AppTunnel.dylib | grep -q "nw_proxy_config_create_socksv5"; then
+            echo "ERROR: Expected iOS 17+ nw_proxy_config symbol not found!"
+            exit 1
+          fi
+          echo "Verification passed: clean sideload-only AppTunnel.dylib"
+
+      - name: Upload AppTunnel.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AppTunnel-dylib-arm64
+          path: dist/AppTunnel.dylib
+          if-no-files-found: error

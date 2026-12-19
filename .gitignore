@@ -1,0 +1,8 @@
+.DS_Store
+.theos/
+packages/
+dist/
+engine/build/
+*.dylib
+*.a
+*.o
