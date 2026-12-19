@@ -357,22 +357,48 @@ static id CachedProxyConfig(void) {
     return cached;
 }
 
+// Proxy that can never connect: ".invalid" is reserved by RFC 6761 and never
+// resolves, and failover is disabled. Used in strict mode when no usable proxy
+// exists, so traffic that NSURLProtocol cannot intercept (WKWebView, WebSocket
+// and stream tasks) fails instead of silently going out directly.
+static id BlackholeProxyConfig(void) {
+    static id cached = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!fnCreateSOCKS5 || !fnSetFailover) return;
+        nw_endpoint_t ep = nw_endpoint_create_host("blocked.apptunnel.invalid", "1080");
+        id proxy = ep ? (__bridge_transfer id)fnCreateSOCKS5((__bridge void *)ep) : nil;
+        if (proxy) {
+            fnSetFailover((__bridge void *)proxy, false);
+            cached = proxy;
+        }
+    });
+    return cached;
+}
+
+// The proxy to install, or nil to leave the object untouched (best-effort
+// mode without a usable proxy).
+static id EffectiveProxyConfig(void) {
+    id proxy = CachedProxyConfig();
+    if (!proxy && gStrictFailClosed) proxy = BlackholeProxyConfig();
+    return proxy;
+}
+
 static void ApplyProxyToConfig(NSURLSessionConfiguration *config) {
     if (!gActive || ![config isKindOfClass:NSURLSessionConfiguration.class]) return;
     @try {
-        id proxy = CachedProxyConfig();
-        if (!proxy) {
-            if (gStrictFailClosed) {
-                NSArray *existing = config.protocolClasses ?: @[];
-                if (![existing containsObject:ATNBlockProtocol.class]) {
-                    config.protocolClasses = [@[ATNBlockProtocol.class] arrayByAddingObjectsFromArray:existing];
-                }
+        BOOL usable = CachedProxyConfig() != nil;
+        if (!usable && gStrictFailClosed) {
+            NSArray *existing = config.protocolClasses ?: @[];
+            if (![existing containsObject:ATNBlockProtocol.class]) {
+                config.protocolClasses = [@[ATNBlockProtocol.class] arrayByAddingObjectsFromArray:existing];
             }
-            return;
         }
+        id proxy = EffectiveProxyConfig();
+        if (!proxy) return;
         config.connectionProxyDictionary = nil;
         ((void (*)(id, SEL, id))objc_msgSend)(config, selSetProxyConfigs, @[proxy]);
-        atomic_fetch_add(&gConfigsHooked, 1);
+        if (usable) atomic_fetch_add(&gConfigsHooked, 1);
     } @catch (NSException *ex) {
         (void)ex;
     }
@@ -382,7 +408,7 @@ static void ApplyProxyToWebDataStore(id dataStore) {
     if (!gActive || !gWebViewProxy || !dataStore) return;
     if (![dataStore respondsToSelector:selSetProxyConfigs]) return;
     @try {
-        id proxy = CachedProxyConfig();
+        id proxy = EffectiveProxyConfig();
         if (proxy) {
             ((void (*)(id, SEL, id))objc_msgSend)(dataStore, selSetProxyConfigs, @[proxy]);
             atomic_fetch_add(&gWebViewsHooked, 1);
