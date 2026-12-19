@@ -469,13 +469,46 @@ static id HookSessionWithDelegate(id self, SEL _cmd, NSURLSessionConfiguration *
     atomic_fetch_add(&gSessionsHooked, 1);
     return origSessionWithDelegate(self, _cmd, copy, delegate, queue);
 }
+static void ATNSharedSessionNoopInvalidate(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+}
+
+static Class ATNSharedSessionClassIMP(id self, SEL _cmd) {
+    (void)_cmd;
+    return class_getSuperclass(object_getClass(self));
+}
+
+// +[NSURLSession sharedSession] must ignore invalidation (documented no-op).
+// Our replacement is an ordinary session, so a host app calling
+// finishTasksAndInvalidate/invalidateAndCancel on it would invalidate it for
+// the rest of the process and every later task would throw. Isa-swizzle the
+// instance (KVO-style) to a subclass where both are no-ops.
+static void ProtectSharedSession(NSURLSession *session) {
+    if (!session) return;
+    Class base = object_getClass(session);
+    char name[256];
+    snprintf(name, sizeof(name), "ATNSharedSession_%s", class_getName(base));
+    Class sub = objc_getClass(name);
+    if (!sub) {
+        sub = objc_allocateClassPair(base, name, 0);
+        if (!sub) return;
+        class_addMethod(sub, @selector(invalidateAndCancel), (IMP)ATNSharedSessionNoopInvalidate, "v@:");
+        class_addMethod(sub, @selector(finishTasksAndInvalidate), (IMP)ATNSharedSessionNoopInvalidate, "v@:");
+        class_addMethod(sub, @selector(class), (IMP)ATNSharedSessionClassIMP, "#@:");
+        objc_registerClassPair(sub);
+    }
+    object_setClass(session, sub);
+}
+
 static id HookSharedSession(id self, SEL _cmd) {
     static NSURLSession *shared = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         shared = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration]];
+        ProtectSharedSession(shared);
     });
-    return shared;
+    return shared ?: origSharedSession(self, _cmd);
 }
 static void HookSetHTTP3(id self, SEL _cmd, BOOL flag) {
     (void)flag;
