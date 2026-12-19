@@ -42,6 +42,13 @@ jobs:
       - name: Run unit tests with race detector
         run: go test -race -v ./...
 
+      - name: Socket policy host tests (real loopback sockets, ASan/UBSan)
+        working-directory: .
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -Isrc tests/socket_policy_test.c src/ATNSocketPolicy.c -lpthread -o /tmp/socket_policy_test
+          /tmp/socket_policy_test
+
   build-dylib:
     name: Build Sideload AppTunnel (dylib & deb)
     runs-on: ubuntu-24.04
