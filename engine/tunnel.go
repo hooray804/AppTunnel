@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
@@ -64,7 +65,10 @@ type Tunnel struct {
 	closed       atomic.Bool
 
 	dialTimeout time.Duration
-	stats       tunnelStats
+	// dial opens an upstream TCP connection inside the tunnel. It is the
+	// netstack dialer in production and is swappable in tests.
+	dial  func(ctx context.Context, network, addr string) (net.Conn, error)
+	stats tunnelStats
 }
 
 func resolveEndpointAddr(host string, port int, timeout time.Duration) (netip.AddrPort, error) {
@@ -134,6 +138,7 @@ func NewTunnel(cfg *TunnelConfig, user, pass string, prebound net.Listener, fall
 		lastEndpoint: ep,
 		conns:        make(map[net.Conn]struct{}),
 		dialTimeout:  15 * time.Second,
+		dial:         netStack.DialContext,
 	}
 	go t.acceptLoop(ln)
 	return t, nil
@@ -176,21 +181,35 @@ func (t *Tunnel) untrackConn(c net.Conn) {
 	t.mu.Unlock()
 }
 
+// isTransientAcceptErr reports accept errors that do not mean the listening
+// socket itself is dead (fd exhaustion, aborted handshakes, deadlines).
+// Rebinding on these would needlessly release the loopback port.
+func isTransientAcceptErr(err error) bool {
+	if isTimeoutErr(err) {
+		return true
+	}
+	return errors.Is(err, syscall.EMFILE) || errors.Is(err, syscall.ENFILE) ||
+		errors.Is(err, syscall.ENOBUFS) || errors.Is(err, syscall.ENOMEM) ||
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EINTR)
+}
+
 func (t *Tunnel) acceptLoop(ln net.Listener) {
+	var backoff time.Duration
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			if t.closed.Load() {
 				return
 			}
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				time.Sleep(25 * time.Millisecond)
+			if isTransientAcceptErr(err) {
+				backoff = min(max(2*backoff, 5*time.Millisecond), time.Second)
+				time.Sleep(backoff)
 				continue
 			}
 			t.rebindListener(ln)
 			return
 		}
+		backoff = 0
 		if !t.trackConn(c) {
 			_ = c.Close()
 			return
@@ -301,7 +320,7 @@ func (t *Tunnel) dialTunnel(host string, port int) (net.Conn, error) {
 	t.stats.totalConns.Add(1)
 	ctx, cancel := context.WithTimeout(context.Background(), t.dialTimeout)
 	defer cancel()
-	c, err := t.netStack.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	c, err := t.dial(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		t.stats.failedConns.Add(1)
 		var dnsErr *net.DNSError
@@ -326,6 +345,10 @@ func (w byteCounterWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// readerOnly hides WriterTo/ReaderFrom so io.CopyBuffer really uses the
+// pooled buffer instead of allocating its own 32 KiB per connection.
+type readerOnly struct{ io.Reader }
+
 func (t *Tunnel) relay(client net.Conn, clientReader *bufio.Reader, upstream net.Conn) {
 	if !t.trackConn(upstream) {
 		_ = upstream.Close()
@@ -342,7 +365,18 @@ func (t *Tunnel) relay(client net.Conn, clientReader *bufio.Reader, upstream net
 	go func() {
 		bp := relayBufPool.Get().(*[]byte)
 		defer relayBufPool.Put(bp)
-		_, _ = io.CopyBuffer(byteCounterWriter{dst: upstream, ctr: &t.stats.txBytes}, clientReader, *bp)
+		up := byteCounterWriter{dst: upstream, ctr: &t.stats.txBytes}
+		var err error
+		// Flush bytes the client pipelined behind its handshake, then read
+		// straight from the socket (bufio.Reader.WriteTo would bypass bp).
+		if n := clientReader.Buffered(); n > 0 {
+			pending, _ := clientReader.Peek(n)
+			_, err = up.Write(pending)
+			_, _ = clientReader.Discard(n)
+		}
+		if err == nil {
+			_, _ = io.CopyBuffer(up, readerOnly{client}, *bp)
+		}
 		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		} else {
@@ -352,7 +386,7 @@ func (t *Tunnel) relay(client net.Conn, clientReader *bufio.Reader, upstream net
 	}()
 
 	downBP := relayBufPool.Get().(*[]byte)
-	_, _ = io.CopyBuffer(byteCounterWriter{dst: client, ctr: &t.stats.rxBytes}, upstream, *downBP)
+	_, _ = io.CopyBuffer(byteCounterWriter{dst: client, ctr: &t.stats.rxBytes}, readerOnly{upstream}, *downBP)
 	relayBufPool.Put(downBP)
 
 	if cw, ok := client.(interface{ CloseWrite() error }); ok {
