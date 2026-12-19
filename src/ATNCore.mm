@@ -36,6 +36,9 @@ static BOOL gWebViewProxy = YES;
 static BOOL gExtendedRouting = YES;
 static BOOL gBlockTraffic = NO;
 static BOOL gPrivacyContextProxied = NO;
+// Set when the previous launches crashed before becoming stable: optional
+// integrations (extended routing, WebKit instance hooks) stay off.
+static BOOL gSafeMode = NO;
 
 // Launch-lifetime loopback listeners reserved here and handed to the engine
 // (redirect IPv4, redirect IPv6, WebKit); -1 once handed over.
@@ -479,15 +482,22 @@ static id EffectiveWebKitProxyConfig(void) {
 
 // Network.framework's default privacy context covers NWConnection and other
 // in-process users of Network.framework that never see an
-// NSURLSessionConfiguration (iOS 17+, looked up dynamically because the
-// build SDK predates it).
+// NSURLSessionConfiguration. nw_privacy_context_add_proxy is iOS 17+ and
+// missing from the build SDK, so only it is looked up dynamically.
+//
+// NW_DEFAULT_PRIVACY_CONTEXT is NOT an object symbol: the header declares
+// `extern const nw_privacy_context_t _nw_privacy_context_default_context`,
+// a variable that holds the object. Passing the variable's address (what
+// dlsym returns) made Network.framework message a fake object inside its own
+// read-only __AUTH_CONST page and crashed every app at launch. Read the
+// variable through the SDK declaration instead.
 static void ApplyDefaultPrivacyContextProxy(void) {
     typedef void (*ATNPrivacyAddProxyFn)(void *context, void *proxy);
     ATNPrivacyAddProxyFn addProxy = (ATNPrivacyAddProxyFn)dlsym(RTLD_DEFAULT, "nw_privacy_context_add_proxy");
-    void *defaultContext = dlsym(RTLD_DEFAULT, "_nw_privacy_context_default_context");
     id proxy = EffectiveProxyConfig();
-    if (!addProxy || !defaultContext || !proxy) return;
-    addProxy(defaultContext, (__bridge void *)proxy);
+    nw_privacy_context_t context = NW_DEFAULT_PRIVACY_CONTEXT;
+    if (!addProxy || !proxy || !context) return;
+    addProxy((__bridge void *)context, (__bridge void *)proxy);
     gPrivacyContextProxied = YES;
 }
 
@@ -702,7 +712,7 @@ static void InstallNetworkHooks(void) {
         // Apps launched through LiveContainer (or that load WebKit lazily)
         // have not loaded WebKit yet when this constructor runs, so the
         // classes below would not exist and nothing would be hooked.
-        dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_LAZY);
+        if (!gSafeMode) dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_LAZY);
         Class wkStore = NSClassFromString(@"WKWebsiteDataStore");
         if (wkStore) {
             if ([wkStore instancesRespondToSelector:selSetProxyConfigs]) {
@@ -718,7 +728,7 @@ static void InstallNetworkHooks(void) {
                 origWKStoreForID = (id (*)(id, SEL, id))ReplaceIMP(wkMeta, idSel, (IMP)HookWKStoreForID);
             }
         }
-        Class wkView = NSClassFromString(@"WKWebView");
+        Class wkView = gSafeMode ? Nil : NSClassFromString(@"WKWebView");
         if (wkView) {
             origWKWebViewInitFrame = (id (*)(id, SEL, CGRect, id))ReplaceIMP(
                 wkView, NSSelectorFromString(@"initWithFrame:configuration:"), (IMP)HookWKWebViewInitFrame);
@@ -1029,6 +1039,7 @@ NSString *ATNBuildDiagnosticsReport(NSDictionary<NSString *, NSString *> *extraC
     [lines addObject:[NSString stringWithFormat:@"Hooks: configs %@ | sessions %@ | webviews %@ | blocked %@ | rebinds %@",
         c[@"configs"], c[@"sessions"], c[@"webviews"], c[@"blocked"], c[@"rebinds"]]];
     NSDictionary *sk = c[@"socket"];
+    if (gSafeMode) [lines addObject:@"SafeMode: yes (previous launches crashed; optional integrations off)"];
     [lines addObject:[NSString stringWithFormat:@"Extended: %@ | NWContext %@ | WebKit port %@ | sockets %@ (images %@, slots %@) redirected %@ tcpBlocked %@ udpBlocked %@",
         ATNSettingExtendedRouting() ? @"on" : @"off", [c[@"privacyContext"] boolValue] ? @"yes" : @"no",
         c[@"webkitPort"], [sk[@"installed"] boolValue] ? @"hooked" : @"off", sk[@"images"], sk[@"slots"],
@@ -1038,6 +1049,51 @@ NSString *ATNBuildDiagnosticsReport(NSDictionary<NSString *, NSString *> *extraC
         [lines addObject:[NSString stringWithFormat:@"Check.%@: %@", k, extraChecks[k]]];
     }
     return [lines componentsJoinedByString:@"\n"];
+}
+
+#pragma mark - Launch Crash Guard
+
+// Counts launches that never stayed active for a few seconds. A file written
+// atomically is used because NSUserDefaults persists asynchronously and the
+// write is lost when the process dies right away, which is exactly the case
+// this guards against. Without it a crash in the constructor would also make
+// the settings screen unreachable.
+static const NSInteger kATNCrashedLaunchesBeforeSafeMode = 2;
+
+static NSString *LaunchGuardPath(void) {
+    NSString *dir = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    return dir ? [dir stringByAppendingPathComponent:@"ATN.LaunchGuard"] : nil;
+}
+
+static NSInteger ReadAndBumpLaunchGuard(void) {
+    NSString *path = LaunchGuardPath();
+    if (!path) return 0;
+    NSInteger pending = [[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL] integerValue];
+    if (pending < 0) pending = 0;
+    [[NSString stringWithFormat:@"%ld", (long)(pending + 1)] writeToFile:path
+                                                              atomically:YES
+                                                                encoding:NSUTF8StringEncoding
+                                                                   error:NULL];
+    return pending;
+}
+
+static void ClearLaunchGuardWhenStable(void) {
+    __block id token = nil;
+    token = [NSNotificationCenter.defaultCenter addObserverForName:@"UIApplicationDidBecomeActiveNotification"
+                                                            object:nil
+                                                             queue:NSOperationQueue.mainQueue
+                                                        usingBlock:^(NSNotification *n) {
+        (void)n;
+        [NSNotificationCenter.defaultCenter removeObserver:token];
+        token = nil;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSString *path = LaunchGuardPath();
+            if (path) [NSFileManager.defaultManager removeItemAtPath:path error:NULL];
+            if (gSafeMode) {
+                ATNShowToast(@"이전 실행이 연속으로 비정상 종료되어 이번 실행은 확장 라우팅 없이 시작했습니다");
+            }
+        });
+    }];
 }
 
 #pragma mark - Constructor Entrypoint
@@ -1059,8 +1115,11 @@ static void ATNEntryPoint(void) {
 
         gStrictFailClosed = ATNSettingStrictFailClosed();
         gBypassLAN = ATNSettingBypassLAN();
+        gSafeMode = ReadAndBumpLaunchGuard() >= kATNCrashedLaunchesBeforeSafeMode;
+        ClearLaunchGuardWhenStable();
+
         gWebViewProxy = ATNSettingWebViewProxy();
-        gExtendedRouting = ATNSettingExtendedRouting();
+        gExtendedRouting = ATNSettingExtendedRouting() && !gSafeMode;
         gActiveMode = ATNSettingMode();
 
         if (![gActiveMode isEqualToString:ATNModeWireGuard]) {
