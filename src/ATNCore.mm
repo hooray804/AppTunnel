@@ -1291,6 +1291,10 @@ NSString *ATNBuildDiagnosticsReport(NSDictionary<NSString *, NSString *> *extraC
         [lines addObject:[NSString stringWithFormat:@"Proxy: active %@ total %@ failed %@ dnsErr %@ | socks %@ http %@ | redirect %@ webkit %@",
             st[@"active"] ?: @0, st[@"total"] ?: @0, st[@"failed"] ?: @0, st[@"dnsErrors"] ?: @0,
             st[@"socks"] ?: @0, st[@"http"] ?: @0, st[@"redirect"] ?: @0, st[@"webkit"] ?: @0]];
+        if (st[@"dnsLookups"]) {
+            [lines addObject:[NSString stringWithFormat:@"DNS: lookups %@ | cache hits %@ | not found %@ | failed %@",
+                st[@"dnsLookups"], st[@"dnsCacheHits"] ?: @0, st[@"dnsNotFound"] ?: @0, st[@"dnsFailures"] ?: @0]];
+        }
         [lines addObject:[NSString stringWithFormat:@"Watchdog: healed %@ | relistens %@ | rebinds %@",
             st[@"healed"] ?: @0, st[@"relistens"] ?: @0, st[@"rebinds"] ?: @0]];
     }
