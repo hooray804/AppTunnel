@@ -21,6 +21,16 @@ on:
         required: false
         type: boolean
         default: false
+      release_notes:
+        description: 'Release notes (Markdown, "\n" for a new line). Ignored if .github/release-notes/<tag>.md exists'
+        required: false
+        type: string
+        default: ''
+      generate_notes:
+        description: 'Append GitHub auto-generated notes (changes and contributors)'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -82,6 +92,24 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Prepare release notes
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          # Notes come from a file committed with the release (good for
+          # longer text, and the only option for tag pushes), else from the
+          # workflow input. The text reaches the shell through env only.
+          NOTES_FILE=".github/release-notes/${TAG}.md"
+          if [ -f "$NOTES_FILE" ]; then
+            cp "$NOTES_FILE" "$RUNNER_TEMP/release-notes.md"
+            echo "Using $NOTES_FILE"
+          else
+            printf '%s\n' "${INPUT_NOTES//\\n/$'\n'}" > "$RUNNER_TEMP/release-notes.md"
+          fi
+          cat "$RUNNER_TEMP/release-notes.md"
+
       - name: Prepare release assets
         id: prep
         env:
@@ -103,7 +131,8 @@ jobs:
           name: AppTunnel ${{ steps.prep.outputs.tag }}
           draft: ${{ inputs.draft == true }}
           prerelease: ${{ inputs.prerelease == true }}
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-notes.md
+          generate_release_notes: ${{ github.event_name == 'push' || inputs.generate_notes }}
           fail_on_unmatched_files: true
           files: |
             release-assets/AppTunnel.dylib
