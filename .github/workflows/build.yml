@@ -88,19 +88,54 @@ jobs:
           go-version-file: engine/go.mod
           cache-dependency-path: engine/go.sum
 
+      # Theos is fetched at one exact commit: the repository variable
+      # THEOS_COMMIT if set, else the current master resolved once here, so
+      # the installer script and the checkout come from the same commit and
+      # the job summary records what a release was built with.
+      - name: Resolve Theos commit
+        id: theos-ref
+        env:
+          PINNED: ${{ vars.THEOS_COMMIT }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PINNED" ]; then
+            REF="$PINNED"
+          else
+            REF="$(git ls-remote https://github.com/roothide/theos.git refs/heads/master | cut -f1)"
+          fi
+          if ! printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::Theos commit must be a 40-character SHA, got '$REF'"
+            exit 1
+          fi
+          echo "sha=$REF" >> "$GITHUB_OUTPUT"
+          echo "Theos: roothide/theos@$REF${PINNED:+ (pinned)}" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Cache Theos toolchain
         uses: actions/cache@v6
         id: theos-cache
         with:
           path: ${{ env.THEOS }}
-          key: roothide-theos-${{ runner.os }}-v1
+          key: roothide-theos-${{ runner.os }}-${{ steps.theos-ref.outputs.sha }}
 
       - name: Install Theos
         if: steps.theos-cache.outputs.cache-hit != 'true'
+        env:
+          THEOS_SHA: ${{ steps.theos-ref.outputs.sha }}
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y fakeroot perl unzip curl
-          bash -c "$(curl -fsSL https://raw.githubusercontent.com/roothide/theos/master/bin/install-theos)"
+          curl -fsSL "https://raw.githubusercontent.com/roothide/theos/${THEOS_SHA}/bin/install-theos" -o "$RUNNER_TEMP/install-theos"
+          bash "$RUNNER_TEMP/install-theos" || echo "::warning::install-theos exited with $?"
+          [ -d "$THEOS/.git" ] || { echo "::error::Theos was not installed"; exit 1; }
+          # The installer clones the default branch; move to the resolved commit.
+          git -C "$THEOS" fetch --quiet origin "$THEOS_SHA" || true
+          git -C "$THEOS" checkout --quiet "$THEOS_SHA"
+          git -C "$THEOS" submodule update --init --recursive --quiet
+          {
+            echo "Theos checkout: $(git -C "$THEOS" rev-parse HEAD)"
+            echo "clang: $(sha256sum "$THEOS/toolchain/linux/iphone/bin/clang" 2>/dev/null | cut -d' ' -f1 || echo n/a)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build Go WireGuard static engine
         run: |
