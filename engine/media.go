@@ -316,7 +316,11 @@ func (mp *mediaProxy) client(t *Tunnel) *http.Client {
 			if t.dial == nil {
 				return nil, errors.New("tunnel has no dialer")
 			}
-			return t.dial(ctx, "tcp", addr) // hostnames resolve inside the tunnel
+			// Counted like the listeners' dials: a player resumed in the
+			// background (lock screen, headphones) can be the tunnel's only
+			// user, and uncounted dials left a dead WireGuard socket unhealed
+			// until the app came to the foreground.
+			return t.dialCounted(ctx, addr) // hostnames resolve inside the tunnel
 		},
 		ForceAttemptHTTP2:     true,
 		DisableCompression:    true, // pass bytes through untouched

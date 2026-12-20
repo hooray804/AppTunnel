@@ -552,10 +552,17 @@ func (t *Tunnel) serveProxyClient(c net.Conn, requireAuth bool) {
 }
 
 func (t *Tunnel) dialTunnel(host string, port int) (net.Conn, error) {
-	t.stats.totalConns.Add(1)
 	ctx, cancel := context.WithTimeout(context.Background(), t.dialTimeout)
 	defer cancel()
-	c, err := t.dial(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	return t.dialCounted(ctx, net.JoinHostPort(host, strconv.Itoa(port)))
+}
+
+// dialCounted dials through the tunnel and counts the attempt. The watchdog
+// reads totalConns to tell a tunnel the app is trying to use from an idle
+// one, so every path into the tunnel (listeners and media proxy) goes here.
+func (t *Tunnel) dialCounted(ctx context.Context, address string) (net.Conn, error) {
+	t.stats.totalConns.Add(1)
+	c, err := t.dial(ctx, "tcp", address)
 	if err != nil {
 		t.stats.failedConns.Add(1)
 		var dnsErr *net.DNSError

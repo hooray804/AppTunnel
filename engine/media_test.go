@@ -158,6 +158,10 @@ func TestMediaProxyEndToEnd(t *testing.T) {
 	if tun.stats.mediaReqs.Load() != 3 {
 		t.Fatalf("expected 3 proxied media requests, got %d", tun.stats.mediaReqs.Load())
 	}
+	// The watchdog sees the tunnel in use only through counted dials.
+	if tun.stats.totalConns.Load() == 0 {
+		t.Fatal("media proxy dials were not counted")
+	}
 
 	// Unknown ids are refused: not an open proxy for other processes.
 	resp, _ = get("http://127.0.0.1:"+strconv.Itoa(port)+"/m/"+strings.Repeat("0", 32)+"/", nil)
