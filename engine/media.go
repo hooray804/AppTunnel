@@ -36,6 +36,7 @@ const (
 	maxPlaylistBytes    = 8 << 20
 	mediaEntryTTL       = 12 * time.Hour
 	mediaTableSoftLimit = 2048
+	mediaTableHardLimit = 8192
 )
 
 type mediaEntry struct {
@@ -66,6 +67,20 @@ func (mt *mediaTable) register(origin *url.URL, cookie string) (string, error) {
 			if now.Sub(e.created) > mediaEntryTTL {
 				delete(mt.m, k)
 			}
+		}
+		// Every asset an app creates registers here (a music app: one per
+		// track), so a long session can pass the soft limit with nothing
+		// expired. Past the hard limit the oldest entry goes; it belongs to
+		// an asset created thousands of assets ago.
+		if len(mt.m) >= mediaTableHardLimit {
+			var oldestKey string
+			var oldest time.Time
+			for k, e := range mt.m {
+				if oldestKey == "" || e.created.Before(oldest) {
+					oldestKey, oldest = k, e.created
+				}
+			}
+			delete(mt.m, oldestKey)
 		}
 	}
 	mt.m[id] = &mediaEntry{origin: origin, cookie: cookie, created: now}
@@ -201,8 +216,9 @@ func (mp *mediaProxy) client(t *Tunnel) *http.Client {
 	if c := mp.clients[t]; c != nil {
 		return c
 	}
-	for old := range mp.clients { // previous tunnel instances
+	for old, c := range mp.clients { // previous tunnel instances
 		if old.closed.Load() {
+			c.CloseIdleConnections()
 			delete(mp.clients, old)
 		}
 	}

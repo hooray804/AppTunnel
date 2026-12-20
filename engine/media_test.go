@@ -209,3 +209,20 @@ func TestRegisterMediaUsesHostReservedPort(t *testing.T) {
 		t.Error("accepted registration without any media port")
 	}
 }
+
+func TestMediaTableBounded(t *testing.T) {
+	mt := newMediaTable()
+	u, _ := url.Parse("https://media.test/a.m3u8")
+	first, _ := mt.register(u, "")
+	for i := 0; i < mediaTableHardLimit+100; i++ {
+		if _, err := mt.register(u, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(mt.m); n > mediaTableHardLimit {
+		t.Fatalf("table grew to %d", n)
+	}
+	if mt.get(first) != nil {
+		t.Fatal("oldest entry was kept past the hard limit")
+	}
+}
