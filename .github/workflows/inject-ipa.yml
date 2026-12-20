@@ -78,11 +78,25 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install cyan (pyzule-rw)
+        env:
+          PINNED: ${{ vars.PYZULE_COMMIT }}
         run: |
           set -euo pipefail
+          # One exact commit: the repository variable PYZULE_COMMIT if set,
+          # else the current main resolved here and recorded in the summary.
+          if [ -n "$PINNED" ]; then
+            REF="$PINNED"
+          else
+            REF="$(git ls-remote https://github.com/asdfzxcvbn/pyzule-rw.git refs/heads/main | cut -f1)"
+          fi
+          if ! printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::pyzule-rw commit must be a 40-character SHA, got '$REF'"
+            exit 1
+          fi
+          echo "pyzule-rw: asdfzxcvbn/pyzule-rw@$REF${PINNED:+ (pinned)}" >> "$GITHUB_STEP_SUMMARY"
           python3 -m venv /tmp/cyan-venv
           /tmp/cyan-venv/bin/pip install --upgrade pip
-          /tmp/cyan-venv/bin/pip install --force-reinstall https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+          /tmp/cyan-venv/bin/pip install --force-reinstall "https://github.com/asdfzxcvbn/pyzule-rw/archive/${REF}.zip"
 
       - name: Download built AppTunnel.dylib
         if: ${{ inputs.tweak_source == 'build' }}
