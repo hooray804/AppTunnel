@@ -183,3 +183,25 @@ func TestMediaProxyWithoutTunnelFails(t *testing.T) {
 		t.Fatalf("expected 502 without a tunnel, got %d", rec.Code)
 	}
 }
+
+func TestRegisterMediaUsesHostReservedPort(t *testing.T) {
+	local, err := registerMedia("https://cdn.example.com/a/b.m3u8?x=1", "", 51234)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(local, "http://127.0.0.1:51234/m/") {
+		t.Fatalf("unexpected local URL %q", local)
+	}
+	id, enc, ok := parseMediaPath(strings.TrimPrefix(local, "http://127.0.0.1:51234"))
+	if !ok || mediaRegistry.get(id) == nil || enc == "" {
+		t.Fatalf("registration not found for %q", local)
+	}
+	for _, bad := range []string{"file:///tmp/a.mp4", "ftp://x/y", "notaurl", "https://"} {
+		if _, err := registerMedia(bad, "", 51234); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	if _, err := registerMedia("https://a/b", "", 0); err == nil {
+		t.Error("accepted registration without any media port")
+	}
+}

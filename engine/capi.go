@@ -240,7 +240,7 @@ func ATN_LookupRedirect(v6 C.int, localPort C.int, outAddr unsafe.Pointer, outLe
 // cookie is an optional Cookie header for the origin.
 //
 //export ATN_RegisterMedia
-func ATN_RegisterMedia(rawURL, cookie *C.char) *C.char {
+func ATN_RegisterMedia(rawURL, cookie *C.char, port C.int) *C.char {
 	if rawURL == nil {
 		return nil
 	}
@@ -248,7 +248,7 @@ func ATN_RegisterMedia(rawURL, cookie *C.char) *C.char {
 	if cookie != nil {
 		c = C.GoString(cookie)
 	}
-	local, err := registerMedia(C.GoString(rawURL), c)
+	local, err := registerMedia(C.GoString(rawURL), c, int(port))
 	if err != nil {
 		return nil
 	}

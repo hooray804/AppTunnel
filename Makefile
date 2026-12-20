@@ -16,7 +16,7 @@ AppTunnel_FILES = \
 
 AppTunnel_CFLAGS = -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Isrc -Iengine/build
 AppTunnel_CCFLAGS = -std=c++17 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Isrc -Iengine/build
-AppTunnel_FRAMEWORKS = Foundation UIKit QuartzCore AVFoundation Network Security UniformTypeIdentifiers CoreFoundation
+AppTunnel_FRAMEWORKS = Foundation UIKit QuartzCore AVFoundation CFNetwork Network Security UniformTypeIdentifiers CoreFoundation
 AppTunnel_LIBRARIES = resolv
 AppTunnel_OBJ_FILES = engine/build/libapptunnel_engine.a
 AppTunnel_LDFLAGS = -Wl,-install_name,@rpath/AppTunnel.dylib

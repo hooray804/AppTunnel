@@ -14,6 +14,7 @@ static atomic_bool gReady;
 static atomic_bool gStrict;
 static atomic_bool gBypassLAN;
 static atomic_bool gRunning;
+static atomic_bool gBlockSTUN;
 static atomic_int gPort4;
 static atomic_int gPort6;
 
@@ -53,10 +54,17 @@ void ATNSocketPolicyInit(const ATNSocketRealFns *real, const ATNSocketEngineFns 
     atomic_store(&gPort6, redirectPort6);
     atomic_store(&gStrict, strict);
     atomic_store(&gBypassLAN, bypassLAN);
+    atomic_store(&gBlockSTUN, false);
     atomic_store(&gReady, true);
 }
 
 void ATNSocketPolicySetTunnelRunning(bool running) { atomic_store(&gRunning, running); }
+
+void ATNSocketPolicySetBlockSTUN(bool block) { atomic_store(&gBlockSTUN, block); }
+
+static bool IsSTUNPort(uint16_t port) {
+    return port == 3478 || port == 5349 || (port >= 19302 && port <= 19309);
+}
 
 ATNSocketCounters ATNSocketPolicyCounters(void) {
     ATNSocketCounters c = {
@@ -200,7 +208,8 @@ typedef enum { ATNPass = 0, ATNBlock, ATNRedirect } ATNDecision;
 static ATNDecision DecideUDP(const ATNDest *d) {
     if (d->port == 53) return ATNPass; // resolver traffic keeps working
     if (atomic_load(&gStrict)) return ATNBlock;
-    if (atomic_load(&gRunning) && d->port == 443) return ATNBlock; // QUIC -> TCP fallback
+    if (atomic_load(&gBlockSTUN) && IsSTUNPort(d->port)) return ATNBlock; // WebRTC IP discovery
+    if (atomic_load(&gRunning) && d->port == 443) return ATNBlock;         // QUIC -> TCP fallback
     return ATNPass;
 }
 

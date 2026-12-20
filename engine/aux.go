@@ -69,9 +69,14 @@ func auxHandler(kind int) func(net.Conn) {
 
 // registerMedia records a remote media URL and returns the loopback URL the
 // player should load instead.
-func registerMedia(rawURL, cookie string) (string, error) {
-	port := auxPort(auxMedia)
+// port is the media listener's port as reserved by the host; registration
+// works before the engine has adopted that socket (connections wait in its
+// backlog), so a player created at launch is not left unrouted.
+func registerMedia(rawURL, cookie string, port int) (string, error) {
 	if port <= 0 {
+		port = auxPort(auxMedia)
+	}
+	if port <= 0 || port > 65535 {
 		return "", errors.New("media proxy not running")
 	}
 	u, err := url.Parse(rawURL)

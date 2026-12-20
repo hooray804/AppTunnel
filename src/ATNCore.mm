@@ -3,9 +3,11 @@
 #import "ATNSocketHooks.h"
 #import "ATNTriggerManager.h"
 
+#import <CFNetwork/CFNetwork.h>
 #import <Network/Network.h>
 #import <Security/Security.h>
 #import <dlfcn.h>
+#import <arpa/inet.h>
 #import <netinet/in.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -42,7 +44,15 @@ static BOOL gSafeMode = NO;
 
 // Launch-lifetime loopback listeners reserved here and handed to the engine
 // (redirect IPv4, redirect IPv6, WebKit); -1 once handed over.
-static int gAuxFD[3] = {-1, -1, -1};
+static int gAuxFD[4] = {-1, -1, -1, -1};
+static int gMediaPort = 0;
+static BOOL gWebRTCBlock = YES;
+static BOOL gMediaRouting = YES;
+static NSDictionary *gStreamSOCKSConfig = nil; // NSStream SOCKS settings, if any
+static atomic_uint gMediaAssets;
+static atomic_uint gStreamsProxied;
+static atomic_uint gJSONShielded;
+static atomic_uint gWebRTCConfigs;
 static int gRedirectPort4 = 0;
 static int gRedirectPort6 = 0;
 static int gWebKitPort = 0;
@@ -101,6 +111,11 @@ void ATNSetSettingStrictFailClosed(BOOL enabled) { SavePref(@"strictFailClosed",
 BOOL ATNSettingExtendedRouting(void) { return BoolPref(@"extendedRouting", YES); }
 void ATNSetSettingExtendedRouting(BOOL enabled) { SavePref(@"extendedRouting", @(enabled)); }
 
+BOOL ATNSettingWebRTCBlock(void) { return BoolPref(@"webRTCBlock", YES); }
+void ATNSetSettingWebRTCBlock(BOOL enabled) { SavePref(@"webRTCBlock", @(enabled)); }
+BOOL ATNSettingMediaRouting(void) { return BoolPref(@"mediaRouting", YES); }
+void ATNSetSettingMediaRouting(BOOL enabled) { SavePref(@"mediaRouting", @(enabled)); }
+
 BOOL ATNSettingFloatingButton(void) { return BoolPref(@"floatingButton", NO); }
 void ATNSetSettingFloatingButton(BOOL enabled) {
     SavePref(@"floatingButton", @(enabled));
@@ -140,6 +155,8 @@ static NSDictionary *NetworkSettingsSnapshot(void) {
         @"bypassLAN": @(ATNSettingBypassLAN()),
         @"strictFailClosed": @(ATNSettingStrictFailClosed()),
         @"extendedRouting": @(ATNSettingExtendedRouting()),
+        @"webRTCBlock": @(ATNSettingWebRTCBlock()),
+        @"mediaRouting": @(ATNSettingMediaRouting()),
         @"secretsRev": @([LoadPrefs()[@"secretsRev"] integerValue]),
     } mutableCopy];
     if (![mode isEqualToString:ATNModeWireGuard]) {
@@ -667,8 +684,58 @@ static id WebDataStoreOfConfiguration(id configuration) {
 // fresh WKWebViewConfiguration - gets its store from WebKit's C++ side and
 // never calls +defaultDataStore, so the class-method hooks alone missed it.
 // The configuration's store is proxied right before the web view exists.
+@protocol ATNWKUserScriptInit
+- (instancetype)initWithSource:(NSString *)source injectionTime:(NSInteger)injectionTime forMainFrameOnly:(BOOL)forMainFrameOnly;
+@end
+
+// Hides the WebRTC constructors before any page script runs (all frames).
+static NSString *const kATNWebRTCShim =
+    @"(function(){try{var n=['RTCPeerConnection','webkitRTCPeerConnection','RTCDataChannel',"
+    @"'RTCRtpSender','RTCRtpReceiver','RTCRtpTransceiver','RTCIceCandidate','RTCIceTransport',"
+    @"'RTCDtlsTransport','RTCSctpTransport','RTCCertificate'];for(var i=0;i<n.length;i++){try{"
+    @"Object.defineProperty(window,n[i],{value:undefined,writable:false,configurable:false,enumerable:false});"
+    @"}catch(e){try{delete window[n[i]];}catch(_){}}}}catch(e){}})();";
+
+static const void *kATNWebRTCConfiguredKey = &kATNWebRTCConfiguredKey;
+
+// WebRTC gathers ICE candidates over UDP from WebKit's network process,
+// where no proxy applies, so STUN reveals the device's real public IP even
+// with all page traffic tunneled. Peer connections are switched off at the
+// engine level where WebKit offers the preference, and the JS constructors
+// are hidden as a fallback.
+static void ApplyWebRTCPolicy(id configuration) {
+    if (!gActive || !gWebRTCBlock || gSafeMode || !configuration) return;
+    @try {
+        SEL prefsSel = NSSelectorFromString(@"preferences");
+        if ([configuration respondsToSelector:prefsSel]) {
+            id prefs = ((id (*)(id, SEL))objc_msgSend)(configuration, prefsSel);
+            SEL off = NSSelectorFromString(@"_setPeerConnectionEnabled:");
+            if ([prefs respondsToSelector:off]) ((void (*)(id, SEL, BOOL))objc_msgSend)(prefs, off, NO);
+        }
+        SEL uccSel = NSSelectorFromString(@"userContentController");
+        if (![configuration respondsToSelector:uccSel]) return;
+        id ucc = ((id (*)(id, SEL))objc_msgSend)(configuration, uccSel);
+        if (!ucc || objc_getAssociatedObject(ucc, kATNWebRTCConfiguredKey)) return;
+        Class scriptClass = NSClassFromString(@"WKUserScript");
+        SEL initSel = @selector(initWithSource:injectionTime:forMainFrameOnly:);
+        SEL addSel = NSSelectorFromString(@"addUserScript:");
+        if (!scriptClass || ![scriptClass instancesRespondToSelector:initSel] || ![ucc respondsToSelector:addSel]) return;
+        // Typed init call so ARC applies init-family ownership rules.
+        id script = [(id<ATNWKUserScriptInit>)[scriptClass alloc] initWithSource:kATNWebRTCShim
+                                                                 injectionTime:0 /* AtDocumentStart */
+                                                              forMainFrameOnly:NO];
+        if (!script) return;
+        ((void (*)(id, SEL, id))objc_msgSend)(ucc, addSel, script);
+        objc_setAssociatedObject(ucc, kATNWebRTCConfiguredKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        atomic_fetch_add(&gWebRTCConfigs, 1);
+    } @catch (NSException *ex) {
+        (void)ex;
+    }
+}
+
 static id HookWKWebViewInitFrame(id self, SEL _cmd, CGRect frame, id configuration) {
-    ApplyProxyToWebDataStore(WebDataStoreOfConfiguration(configuration));
+    if (gWebViewProxy) ApplyProxyToWebDataStore(WebDataStoreOfConfiguration(configuration));
+    ApplyWebRTCPolicy(configuration);
     return origWKWebViewInitFrame(self, _cmd, frame, configuration);
 }
 
@@ -676,9 +743,142 @@ static id HookWKWebViewInitCoder(id self, SEL _cmd, id coder) {
     id view = origWKWebViewInitCoder(self, _cmd, coder);
     SEL cfgSel = NSSelectorFromString(@"configuration");
     if (view && [view respondsToSelector:cfgSel]) {
-        ApplyProxyToWebDataStore(WebDataStoreOfConfiguration(((id (*)(id, SEL))objc_msgSend)(view, cfgSel)));
+        id cfg = ((id (*)(id, SEL))objc_msgSend)(view, cfgSel);
+        if (gWebViewProxy) ApplyProxyToWebDataStore(WebDataStoreOfConfiguration(cfg));
+        ApplyWebRTCPolicy(cfg);
     }
     return view;
+}
+
+#pragma mark - Host Classification
+
+// True for hosts that must not be tunneled: loopback always, LAN names and
+// private ranges when LAN bypass is on.
+static BOOL ATNHostIsLocal(NSString *host) {
+    if (![host isKindOfClass:NSString.class] || !host.length) return YES;
+    NSString *h = host.lowercaseString;
+    if ([h hasPrefix:@"["] && [h hasSuffix:@"]"] && h.length > 2) h = [h substringWithRange:NSMakeRange(1, h.length - 2)];
+    if ([h isEqualToString:@"localhost"] || [h hasSuffix:@".localhost"]) return YES;
+    const char *c = h.UTF8String;
+    struct in_addr a4;
+    struct in6_addr a6;
+    if (c && inet_pton(AF_INET, c, &a4) == 1) {
+        uint32_t a = ntohl(a4.s_addr);
+        if ((a >> 24) == 127 || a == 0) return YES;
+        if (!gBypassLAN) return NO;
+        return (a >> 24) == 10 || (a >> 20) == 0xAC1 || (a >> 16) == 0xC0A8 || (a >> 16) == 0xA9FE;
+    }
+    if (c && inet_pton(AF_INET6, c, &a6) == 1) {
+        if (IN6_IS_ADDR_LOOPBACK(&a6) || IN6_IS_ADDR_UNSPECIFIED(&a6)) return YES;
+        if (IN6_IS_ADDR_V4MAPPED(&a6)) {
+            char v4[INET_ADDRSTRLEN];
+            if (inet_ntop(AF_INET, &a6.s6_addr[12], v4, sizeof(v4))) return ATNHostIsLocal(@(v4));
+        }
+        if (!gBypassLAN) return NO;
+        return IN6_IS_ADDR_LINKLOCAL(&a6) || (a6.s6_addr[0] & 0xFE) == 0xFC;
+    }
+    return gBypassLAN && ([h hasSuffix:@".local"] || [h hasSuffix:@".home.arpa"]);
+}
+
+#pragma mark - AVFoundation Media Routing
+
+static id (*origAVURLAssetInit)(id, SEL, NSURL *, NSDictionary *);
+
+// AVPlayer loads media in a system process that ignores every in-app proxy
+// setting. Remote asset URLs are rewritten to the engine's loopback media
+// proxy, which fetches them through the tunnel. In strict mode an asset that
+// cannot be routed gets a dead loopback URL instead of leaking.
+static NSURL *RouteMediaURL(NSURL *url, NSDictionary *options) {
+    if (![url isKindOfClass:NSURL.class]) return nil;
+    NSString *scheme = url.scheme.lowercaseString;
+    if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) return nil;
+    if (ATNHostIsLocal(url.host)) return nil;
+    NSURL *routed = nil;
+    if (gMediaPort > 0) {
+        NSString *cookie = nil;
+        id cookies = [options isKindOfClass:NSDictionary.class] ? options[@"AVURLAssetHTTPCookiesKey"] : nil;
+        if ([cookies isKindOfClass:NSArray.class] && [(NSArray *)cookies count]) {
+            cookie = [NSHTTPCookie requestHeaderFieldsWithCookies:cookies][@"Cookie"];
+        }
+        const char *raw = url.absoluteString.UTF8String;
+        char *local = raw ? ATN_RegisterMedia((char *)raw, (char *)(cookie.UTF8String ?: ""), gMediaPort) : NULL;
+        if (local) {
+            routed = [NSURL URLWithString:@(local)];
+            ATN_FreeString(local);
+        }
+    }
+    if (routed) {
+        atomic_fetch_add(&gMediaAssets, 1);
+        return routed;
+    }
+    if (gStrictFailClosed) {
+        return [NSURL URLWithString:[NSString stringWithFormat:@"http://127.0.0.1:%d/m/blocked", gMediaPort > 0 ? gMediaPort : 9]];
+    }
+    return nil;
+}
+
+static id HookAVURLAssetInit(id self, SEL _cmd, NSURL *url, NSDictionary *options) {
+    NSURL *routed = (gActive && !gSafeMode) ? RouteMediaURL(url, options) : nil;
+    return origAVURLAssetInit(self, _cmd, routed ?: url, options);
+}
+
+#pragma mark - NSStream / CFStream SOCKS
+
+static NSDictionary *StreamSOCKSConfig(void) {
+    if (gStreamSOCKSConfig) return gStreamSOCKSConfig;
+    if (gStrictFailClosed) {
+        // Nothing can carry the stream; point it at a closed loopback port.
+        return @{NSStreamSOCKSProxyHostKey: @"127.0.0.1", NSStreamSOCKSProxyPortKey: @9,
+                 NSStreamSOCKSProxyVersionKey: NSStreamSOCKSProxyVersion5};
+    }
+    return nil;
+}
+
+// Socket streams (NSStream getStreamsToHost..., CFStreamCreatePairWithSocket
+// ToHost) open their sockets inside CFNetwork, out of reach of the connect()
+// rebinding, but honor a per-stream SOCKS proxy.
+static void ApplyStreamProxy(CFReadStreamRef rs, CFWriteStreamRef ws, NSString *host) {
+    if (!gActive || gSafeMode || ATNHostIsLocal(host)) return;
+    NSDictionary *cfg = StreamSOCKSConfig();
+    if (!cfg) return;
+    BOOL ok = NO;
+    if (rs) ok |= CFReadStreamSetProperty(rs, kCFStreamPropertySOCKSProxy, (__bridge CFDictionaryRef)cfg);
+    if (ws) ok |= CFWriteStreamSetProperty(ws, kCFStreamPropertySOCKSProxy, (__bridge CFDictionaryRef)cfg);
+    if (ok) atomic_fetch_add(&gStreamsProxied, 1);
+}
+
+static void ATNApplyCFStreamProxy(CFReadStreamRef rs, CFWriteStreamRef ws, CFStringRef host) {
+    ApplyStreamProxy(rs, ws, (__bridge NSString *)host);
+}
+
+static void (*origStreamsToHost)(id, SEL, NSString *, NSInteger, NSInputStream *__autoreleasing *, NSOutputStream *__autoreleasing *);
+
+static void HookStreamsToHost(id self, SEL _cmd, NSString *host, NSInteger port,
+                              NSInputStream *__autoreleasing *input, NSOutputStream *__autoreleasing *output) {
+    origStreamsToHost(self, _cmd, host, port, input, output);
+    ApplyStreamProxy(input ? (__bridge CFReadStreamRef)*input : NULL,
+                     output ? (__bridge CFWriteStreamRef)*output : NULL, host);
+}
+
+#pragma mark - Crash Shield
+
+static id (*origJSONObjectWithData)(id, SEL, NSData *, NSJSONReadingOptions, NSError *__autoreleasing *);
+
+// A request that fails (more likely through a tunnel that is reconnecting)
+// delivers nil data. +JSONObjectWithData: throws for nil instead of
+// returning an error, and code that skips the error check crashes - as an
+// injected tweak in Endel did. Report it as the error it is.
+static id HookJSONObjectWithData(id self, SEL _cmd, NSData *data, NSJSONReadingOptions opt, NSError *__autoreleasing *error) {
+    if (!data) {
+        if (error) {
+            *error = [NSError errorWithDomain:NSCocoaErrorDomain
+                                         code:NSPropertyListReadCorruptError
+                                     userInfo:@{NSDebugDescriptionErrorKey: @"No data (the request failed)."}];
+        }
+        atomic_fetch_add(&gJSONShielded, 1);
+        return nil;
+    }
+    return origJSONObjectWithData(self, _cmd, data, opt, error);
 }
 
 // Keep the tunnel proxy when the app (e.g. a browser with its own proxy
@@ -708,11 +908,30 @@ static void InstallNetworkHooks(void) {
 
     if (gExtendedRouting) ApplyDefaultPrivacyContextProxy();
 
-    if (gWebViewProxy) {
+    Class jsonMeta = object_getClass(NSJSONSerialization.class);
+    origJSONObjectWithData = (id (*)(id, SEL, NSData *, NSJSONReadingOptions, NSError *__autoreleasing *))ReplaceIMP(
+        jsonMeta, @selector(JSONObjectWithData:options:error:), (IMP)HookJSONObjectWithData);
+
+    Class streamMeta = object_getClass(NSStream.class);
+    SEL streamsSel = @selector(getStreamsToHostWithName:port:inputStream:outputStream:);
+    if ([NSStream respondsToSelector:streamsSel]) {
+        origStreamsToHost = (void (*)(id, SEL, NSString *, NSInteger, NSInputStream *__autoreleasing *, NSOutputStream *__autoreleasing *))
+            ReplaceIMP(streamMeta, streamsSel, (IMP)HookStreamsToHost);
+    }
+
+    Class avAsset = NSClassFromString(@"AVURLAsset");
+    if (avAsset && gMediaRouting && !gSafeMode && [gActiveMode isEqualToString:ATNModeWireGuard]) {
+        origAVURLAssetInit = (id (*)(id, SEL, NSURL *, NSDictionary *))ReplaceIMP(
+            avAsset, @selector(initWithURL:options:), (IMP)HookAVURLAssetInit);
+    }
+
+    if (gWebViewProxy || gWebRTCBlock) {
         // Apps launched through LiveContainer (or that load WebKit lazily)
         // have not loaded WebKit yet when this constructor runs, so the
         // classes below would not exist and nothing would be hooked.
         if (!gSafeMode) dlopen("/System/Library/Frameworks/WebKit.framework/WebKit", RTLD_LAZY);
+    }
+    if (gWebViewProxy) {
         Class wkStore = NSClassFromString(@"WKWebsiteDataStore");
         if (wkStore) {
             if ([wkStore instancesRespondToSelector:selSetProxyConfigs]) {
@@ -728,13 +947,13 @@ static void InstallNetworkHooks(void) {
                 origWKStoreForID = (id (*)(id, SEL, id))ReplaceIMP(wkMeta, idSel, (IMP)HookWKStoreForID);
             }
         }
-        Class wkView = gSafeMode ? Nil : NSClassFromString(@"WKWebView");
-        if (wkView) {
-            origWKWebViewInitFrame = (id (*)(id, SEL, CGRect, id))ReplaceIMP(
-                wkView, NSSelectorFromString(@"initWithFrame:configuration:"), (IMP)HookWKWebViewInitFrame);
-            origWKWebViewInitCoder = (id (*)(id, SEL, id))ReplaceIMP(
-                wkView, @selector(initWithCoder:), (IMP)HookWKWebViewInitCoder);
-        }
+    }
+    Class wkView = (gSafeMode || !(gWebViewProxy || gWebRTCBlock)) ? Nil : NSClassFromString(@"WKWebView");
+    if (wkView) {
+        origWKWebViewInitFrame = (id (*)(id, SEL, CGRect, id))ReplaceIMP(
+            wkView, NSSelectorFromString(@"initWithFrame:configuration:"), (IMP)HookWKWebViewInitFrame);
+        origWKWebViewInitCoder = (id (*)(id, SEL, id))ReplaceIMP(
+            wkView, @selector(initWithCoder:), (IMP)HookWKWebViewInitCoder);
     }
 }
 
@@ -786,9 +1005,9 @@ static BOOL ReserveLoopbackSocket(void) {
 // from the constructor: Go exports must not be called before the c-archive
 // runtime has finished initializing.
 static void HandOffAuxListeners(void) {
-    if (gAuxFD[0] < 0 && gAuxFD[1] < 0 && gAuxFD[2] < 0) return;
-    ATN_StartAux(gAuxFD[0], gAuxFD[1], gAuxFD[2]);
-    gAuxFD[0] = gAuxFD[1] = gAuxFD[2] = -1;
+    if (gAuxFD[0] < 0 && gAuxFD[1] < 0 && gAuxFD[2] < 0 && gAuxFD[3] < 0) return;
+    ATN_StartAux(gAuxFD[0], gAuxFD[1], gAuxFD[2], gAuxFD[3]);
+    gAuxFD[0] = gAuxFD[1] = gAuxFD[2] = gAuxFD[3] = -1;
 }
 
 static void FillRandomHex(char out[33]) {
@@ -884,9 +1103,28 @@ void ATNRequestRebind(BOOL manual) {
     });
 }
 
+// Runs on the main thread as the app returns to the foreground, before its
+// own code gets to issue requests: loopback listeners reclaimed while the
+// app was suspended are re-bound right away instead of on the next watchdog
+// tick, so the first requests after resuming do not fail.
+static void EnsureListenersBeforeAppResumes(void) {
+    static CFAbsoluteTime lastRun = 0;
+    if (!gActive || ![gActiveMode isEqualToString:ATNModeWireGuard]) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - lastRun < 1.0) return; // app and scene notifications both fire
+    lastRun = now;
+    ATN_EnsureListeners();
+}
+
 static void ObserveAppLifecycle(void) {
     static CFAbsoluteTime bgAt = 0;
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    for (NSString *name in @[@"UISceneWillEnterForegroundNotification", @"UIApplicationWillEnterForegroundNotification"]) {
+        [nc addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
+            if (NSThread.isMainThread) EnsureListenersBeforeAppResumes();
+        }];
+    }
     [nc addObserverForName:@"UIApplicationDidEnterBackgroundNotification" object:nil queue:nil usingBlock:^(NSNotification *n) {
         (void)n;
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
@@ -958,6 +1196,18 @@ static void StartExternalProxyMode(void) {
             gExtUser = strdup(user.UTF8String);
             gExtPass = strdup((pass ?: @"").UTF8String);
         }
+        if ([gActiveMode isEqualToString:ATNModeSOCKS5]) {
+            NSMutableDictionary *cfg = [@{
+                NSStreamSOCKSProxyHostKey: host,
+                NSStreamSOCKSProxyPortKey: @(port.integerValue),
+                NSStreamSOCKSProxyVersionKey: NSStreamSOCKSProxyVersion5,
+            } mutableCopy];
+            if (user.length) {
+                cfg[NSStreamSOCKSProxyUserKey] = user;
+                cfg[NSStreamSOCKSProxyPasswordKey] = pass ?: @"";
+            }
+            gStreamSOCKSConfig = cfg;
+        }
     }
     SetTunnelState(gBlockTraffic ? ATNTunnelStateBlocked : ATNTunnelStateExternalProxy);
     InstallNetworkHooks();
@@ -988,6 +1238,10 @@ NSDictionary *ATNHookCounters(void) {
         @"privacyContext": @(gPrivacyContextProxied),
         @"webkitPort": @(gWebKitPort),
         @"socket": ATNSocketHookCounters(),
+        @"media": @(atomic_load(&gMediaAssets)),
+        @"streams": @(atomic_load(&gStreamsProxied)),
+        @"jsonShielded": @(atomic_load(&gJSONShielded)),
+        @"webrtc": @(atomic_load(&gWebRTCConfigs)),
     };
 }
 
@@ -1046,6 +1300,9 @@ NSString *ATNBuildDiagnosticsReport(NSDictionary<NSString *, NSString *> *extraC
         c[@"configs"], c[@"sessions"], c[@"webviews"], c[@"blocked"], c[@"rebinds"]]];
     NSDictionary *sk = c[@"socket"];
     if (gSafeMode) [lines addObject:@"SafeMode: yes (previous launches crashed; optional integrations off)"];
+    [lines addObject:[NSString stringWithFormat:@"Leak protection: WebRTC %@ (configs %@) | media %@ (assets %@) | streams %@ | json shield %@",
+        ATNSettingWebRTCBlock() ? @"blocked" : @"allowed", c[@"webrtc"],
+        ATNSettingMediaRouting() ? @"routed" : @"direct", c[@"media"], c[@"streams"], c[@"jsonShielded"]]];
     [lines addObject:[NSString stringWithFormat:@"Extended: %@ | NWContext %@ | WebKit port %@ | sockets %@ (images %@, slots %@, chained %@) redirected %@ tcpBlocked %@ udpBlocked %@",
         ATNSettingExtendedRouting() ? @"on" : @"off", [c[@"privacyContext"] boolValue] ? @"yes" : @"no",
         c[@"webkitPort"], [sk[@"installed"] boolValue] ? @"hooked" : @"off", sk[@"images"], sk[@"slots"],
@@ -1126,6 +1383,8 @@ static void ATNEntryPoint(void) {
 
         gWebViewProxy = ATNSettingWebViewProxy();
         gExtendedRouting = ATNSettingExtendedRouting() && !gSafeMode;
+        gWebRTCBlock = ATNSettingWebRTCBlock();
+        gMediaRouting = ATNSettingMediaRouting();
         gActiveMode = ATNSettingMode();
 
         if (![gActiveMode isEqualToString:ATNModeWireGuard]) {
@@ -1147,6 +1406,15 @@ static void ATNEntryPoint(void) {
             gAuxFD[1] = ReserveLoopbackListener(AF_INET6, &gRedirectPort6);
         }
         if (gWebViewProxy) gAuxFD[2] = ReserveLoopbackListener(AF_INET, &gWebKitPort);
+        if (gMediaRouting && !gSafeMode) gAuxFD[3] = ReserveLoopbackListener(AF_INET, &gMediaPort);
+        // NSStream/CFStream sockets: SOCKS5 to the authenticated main listener.
+        gStreamSOCKSConfig = @{
+            NSStreamSOCKSProxyHostKey: @"127.0.0.1",
+            NSStreamSOCKSProxyPortKey: @(gLocalPort),
+            NSStreamSOCKSProxyVersionKey: NSStreamSOCKSProxyVersion5,
+            NSStreamSOCKSProxyUserKey: @(gLocalUser),
+            NSStreamSOCKSProxyPasswordKey: @(gLocalPass),
+        };
 
         gActive = YES;
         SetTunnelState(ATNTunnelStateStarting);
@@ -1154,7 +1422,9 @@ static void ATNEntryPoint(void) {
         if (gExtendedRouting) {
             // A missing listener (port 0) makes the policy block that family
             // in strict mode and pass it in best-effort mode.
+            ATNSocketHooksSetStreamConfigurator(ATNApplyCFStreamProxy);
             ATNSocketHooksInstall(gRedirectPort4, gRedirectPort6, gStrictFailClosed, gBypassLAN);
+            ATNSocketHooksSetBlockSTUN(gWebRTCBlock);
         }
 
         char envProxy[128];

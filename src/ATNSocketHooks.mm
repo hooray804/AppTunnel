@@ -2,6 +2,8 @@
 #import "ATNEngineBridge.h"
 #import "ATNSocketPolicy.h"
 
+#import <CFNetwork/CFNetwork.h>
+
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -24,13 +26,43 @@ typedef struct {
     ATNSocketFn fn;
 } ATNRebinding;
 
-static ATNRebinding gRebindings[8];
+static ATNRebinding gRebindings[12];
 static size_t gRebindingCount = 0;
 static const struct mach_header *gSelfHeader = NULL;
 static atomic_bool gInstalled;
 static atomic_uint gImagesPatched;
 static atomic_uint gSlotsPatched;
 static atomic_uint gForeignHooks;
+static ATNStreamConfigurator gStreamConfigurator = NULL;
+
+// CFStream factories: not socket calls, so not part of the policy chain.
+typedef void (*ATNCFStreamToHostFn)(CFAllocatorRef, CFStringRef, UInt32, CFReadStreamRef *, CFWriteStreamRef *);
+typedef void (*ATNCFStreamToCFHostFn)(CFAllocatorRef, CFHostRef, SInt32, CFReadStreamRef *, CFWriteStreamRef *);
+static ATNCFStreamToHostFn gRealStreamToHost = NULL;
+static ATNCFStreamToCFHostFn gRealStreamToCFHost = NULL;
+
+static void ATNHook_CFStreamToHost(CFAllocatorRef alloc, CFStringRef host, UInt32 port,
+                                   CFReadStreamRef *rs, CFWriteStreamRef *ws) {
+    gRealStreamToHost(alloc, host, port, rs, ws);
+    if (gStreamConfigurator) gStreamConfigurator(rs ? *rs : NULL, ws ? *ws : NULL, host);
+}
+
+static void ATNHook_CFStreamToCFHost(CFAllocatorRef alloc, CFHostRef host, SInt32 port,
+                                     CFReadStreamRef *rs, CFWriteStreamRef *ws) {
+    gRealStreamToCFHost(alloc, host, port, rs, ws);
+    if (!gStreamConfigurator) return;
+    CFStringRef name = NULL;
+    CFArrayRef names = host ? CFHostGetNames(host, NULL) : NULL;
+    if (names && CFArrayGetCount(names) > 0) {
+        CFTypeRef first = CFArrayGetValueAtIndex(names, 0);
+        if (first && CFGetTypeID(first) == CFStringGetTypeID()) name = (CFStringRef)first;
+    }
+    // An address-only host has no name; treated as remote by the configurator.
+    gStreamConfigurator(rs ? *rs : NULL, ws ? *ws : NULL, name);
+}
+
+void ATNSocketHooksSetStreamConfigurator(ATNStreamConfigurator fn) { gStreamConfigurator = fn; }
+void ATNSocketHooksSetBlockSTUN(BOOL block) { ATNSocketPolicySetBlockSTUN(block); }
 
 #ifndef MH_DYLIB_IN_CACHE
 #define MH_DYLIB_IN_CACHE 0x80000000
@@ -115,6 +147,12 @@ static void *SystemFunction(const char *name) {
     return IsSystemAddress(p) ? p : NULL;
 }
 
+// Any exported system function, verified to live in a system image.
+static void *VerifiedSystemSymbol(const char *name) {
+    void *p = dlsym(RTLD_DEFAULT, name);
+    return IsSystemAddress(p) ? p : NULL;
+}
+
 // Images that interpose symbols call their "originals" through their own
 // GOT on purpose; never touch them.
 static bool HasInterposeSection(const struct mach_header_64 *h) {
@@ -163,6 +201,7 @@ static const ATNRebinding *RebindingFor(const char *symbol) {
 // re-entrancy guard keeps the chain finite whichever way the calls go.
 // A value inside the slot's own image is an unbound lazy stub, not a hook.
 static void AdoptForeignHook(const ATNRebinding *rb, void *value, const struct mach_header *slotImage) {
+    if (rb->fn >= ATNSocketFnCount) return; // not a chained socket call
     if (!value || value == rb->replacement || value == ATNSocketPolicySystemFn(rb->fn)) return;
     Dl_info info;
     if (!dladdr(value, &info) || !info.dli_fbase) return;
@@ -302,6 +341,14 @@ void ATNSocketHooksInstall(int redirectPort4, int redirectPort6, BOOL strict, BO
         AddRebinding("_sendmsg", (void *)ATNHook_sendmsg, ATNSocketFnSendmsg);
         AddRebinding("_getpeername", (void *)ATNHook_getpeername, ATNSocketFnGetpeername);
         if (real.connectx) AddRebinding("_connectx", (void *)ATNHook_connectx, ATNSocketFnConnectx);
+        gRealStreamToHost = (ATNCFStreamToHostFn)VerifiedSystemSymbol("CFStreamCreatePairWithSocketToHost");
+        gRealStreamToCFHost = (ATNCFStreamToCFHostFn)VerifiedSystemSymbol("CFStreamCreatePairWithSocketToCFHost");
+        if (gRealStreamToHost) {
+            AddRebinding("_CFStreamCreatePairWithSocketToHost", (void *)ATNHook_CFStreamToHost, ATNSocketFnCount);
+        }
+        if (gRealStreamToCFHost) {
+            AddRebinding("_CFStreamCreatePairWithSocketToCFHost", (void *)ATNHook_CFStreamToCFHost, ATNSocketFnCount);
+        }
         atomic_store(&gInstalled, true);
         // Runs for every image already loaded, then for each later one
         // (LiveContainer guests, dlopen'd frameworks).

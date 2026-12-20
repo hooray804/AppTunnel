@@ -65,6 +65,9 @@ typedef enum {
 bool ATNSocketPolicySetNext(ATNSocketFn fn, void *hook);
 void *ATNSocketPolicySystemFn(ATNSocketFn fn);
 void ATNSocketPolicySetTunnelRunning(bool running);
+// Refuse UDP to the standard STUN/TURN ports (3478, 5349, 19302-19309)
+// outside strict mode too, so native WebRTC stacks cannot learn the real IP.
+void ATNSocketPolicySetBlockSTUN(bool block);
 
 typedef struct {
     uint64_t redirected;

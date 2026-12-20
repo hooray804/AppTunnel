@@ -52,6 +52,13 @@ void ATNSetSettingStrictFailClosed(BOOL enabled);
 BOOL ATNSettingExtendedRouting(void);
 void ATNSetSettingExtendedRouting(BOOL enabled);
 
+// Leak protection: block WebRTC in web views (it would expose the real IP
+// over UDP), and route AVPlayer media through the tunnel (WireGuard mode).
+BOOL ATNSettingWebRTCBlock(void);
+void ATNSetSettingWebRTCBlock(BOOL enabled);
+BOOL ATNSettingMediaRouting(void);
+void ATNSetSettingMediaRouting(BOOL enabled);
+
 BOOL ATNSettingFloatingButton(void);
 void ATNSetSettingFloatingButton(BOOL enabled);
 

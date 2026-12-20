@@ -26,6 +26,7 @@ typedef NS_ENUM(NSInteger, ATNSection) {
     ATNSectionControl = 0,
     ATNSectionProfileOrServer,
     ATNSectionCompatibility,
+    ATNSectionLeakProtection,
     ATNSectionDiagnostics,
     ATNSectionCount
 };
@@ -147,6 +148,8 @@ static NSString *ATNFormatBytes(long long b) {
 @property(nonatomic, strong) UISwitch *strictSwitch;
 @property(nonatomic, strong) UISwitch *floatingSwitch;
 @property(nonatomic, strong) UISwitch *extendedSwitch;
+@property(nonatomic, strong) UISwitch *webRTCSwitch;
+@property(nonatomic, strong) UISwitch *mediaSwitch;
 
 @property(nonatomic, copy, nullable) NSDictionary *wgSummary;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *checks;
@@ -189,6 +192,8 @@ static NSString *ATNFormatBytes(long long b) {
     self.strictSwitch = [self makeSwitch:ATNSettingStrictFailClosed() action:@selector(compatSwitchChanged:)];
     self.floatingSwitch = [self makeSwitch:ATNSettingFloatingButton() action:@selector(floatingChanged:)];
     self.extendedSwitch = [self makeSwitch:ATNSettingExtendedRouting() action:@selector(compatSwitchChanged:)];
+    self.webRTCSwitch = [self makeSwitch:ATNSettingWebRTCBlock() action:@selector(compatSwitchChanged:)];
+    self.mediaSwitch = [self makeSwitch:ATNSettingMediaRouting() action:@selector(compatSwitchChanged:)];
 
     self.modeControl = [[UISegmentedControl alloc] initWithItems:@[@"WireGuard", @"HTTP", @"HTTPS", @"SOCKS5"]];
     self.modeControl.selectedSegmentIndex = [self indexForMode:ATNSettingMode()];
@@ -286,6 +291,8 @@ static NSString *ATNFormatBytes(long long b) {
     self.strictSwitch.on = ATNSettingStrictFailClosed();
     self.floatingSwitch.on = ATNSettingFloatingButton();
     self.extendedSwitch.on = ATNSettingExtendedRouting();
+    self.webRTCSwitch.on = ATNSettingWebRTCBlock();
+    self.mediaSwitch.on = ATNSettingMediaRouting();
     self.passField.placeholder = ATNHasStoredProxyPassword() ? @"저장됨 (변경 시 입력)" : @"선택 사항";
     [self rebuildHeaderCard];
     [self.tableView reloadData];
@@ -497,6 +504,8 @@ static NSString *ATNFormatBytes(long long b) {
     if (sw == self.webViewSwitch) ATNSetSettingWebViewProxy(sw.on);
     else if (sw == self.lanBypassSwitch) ATNSetSettingBypassLAN(sw.on);
     else if (sw == self.extendedSwitch) ATNSetSettingExtendedRouting(sw.on);
+    else if (sw == self.webRTCSwitch) ATNSetSettingWebRTCBlock(sw.on);
+    else if (sw == self.mediaSwitch) ATNSetSettingMediaRouting(sw.on);
     else if (sw == self.strictSwitch) ATNSetSettingStrictFailClosed(sw.on);
     ATNShowToast(@"앱 재시작 후 적용됩니다");
     [self rebuildHeaderCard];
@@ -737,6 +746,7 @@ static NSString *ATNFormatBytes(long long b) {
             if ([self isWGSelected]) return self.wgSummary ? 4 : 2;
             return 5;
         case ATNSectionCompatibility: return 5;
+        case ATNSectionLeakProtection: return 2;
         case ATNSectionDiagnostics:
             return (ATNIsActiveThisLaunch() && [ATNActiveMode() isEqualToString:ATNModeWireGuard]) ? 4 : 3;
         default: return 0;
@@ -749,6 +759,7 @@ static NSString *ATNFormatBytes(long long b) {
         case ATNSectionControl: return @"연결 제어";
         case ATNSectionProfileOrServer: return [self isWGSelected] ? @"WireGuard 프로필" : @"외부 프록시 서버";
         case ATNSectionCompatibility: return @"범용 호환성 및 접근";
+        case ATNSectionLeakProtection: return @"누수 방지";
         case ATNSectionDiagnostics: return @"연결 확인 및 진단";
         default: return nil;
     }
@@ -758,6 +769,9 @@ static NSString *ATNFormatBytes(long long b) {
     (void)tableView;
     if (section == ATNSectionCompatibility) {
         return @"확장 라우팅은 자체 네트워크 엔진(Chromium/Cronet 등)을 쓰는 앱의 연결까지 터널로 보내고 QUIC(UDP)을 TCP로 강제합니다. 유튜브·유튜브 뮤직 재생처럼 API와 미디어가 다른 경로로 나가는 앱에 필요합니다. 패스키, Apple Pay, 푸시 알림 등 시스템 데몬 기능은 자동으로 우회되어 정상 동작합니다. 볼륨 업·다운·업·다운 단축 입력은 언제나 사용할 수 있습니다.";
+    }
+    if (section == ATNSectionLeakProtection) {
+        return @"WebRTC는 프록시를 거치지 않는 UDP로 실제 IP를 드러내므로, 켜 두면 웹뷰의 WebRTC(화상통화·P2P)와 STUN 포트를 막습니다. 미디어 터널링은 시스템 프로세스가 직접 받는 AVPlayer 영상·음악을 로컬 프록시로 바꿔 터널로 보냅니다(WireGuard 모드). 이 경우 AirPlay로 영상을 다른 기기에 넘기면 재생되지 않을 수 있습니다. 시스템 데몬(푸시, 백그라운드 다운로드 등)과 OS의 DNS 조회는 앱 단위로 터널링할 수 없습니다.";
     }
     return nil;
 }
@@ -873,6 +887,19 @@ static NSString *ATNFormatBytes(long long b) {
                 cell.textLabel.text = @"플로팅 빠른 설정 버튼 표시";
                 cell.detailTextLabel.text = @"화면 가장자리에 드래그 가능한 상태 아이콘 표시";
                 cell.accessoryView = self.floatingSwitch;
+            }
+            break;
+        }
+        case ATNSectionLeakProtection: {
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            if (indexPath.row == 0) {
+                cell.textLabel.text = @"WebRTC 차단";
+                cell.detailTextLabel.text = @"웹뷰 WebRTC와 STUN/TURN 포트 차단 (실제 IP 노출 방지)";
+                cell.accessoryView = self.webRTCSwitch;
+            } else {
+                cell.textLabel.text = @"미디어(AVPlayer) 터널링";
+                cell.detailTextLabel.text = @"영상·음악 스트림과 HLS 재생목록도 터널로 (WireGuard 모드)";
+                cell.accessoryView = self.mediaSwitch;
             }
             break;
         }

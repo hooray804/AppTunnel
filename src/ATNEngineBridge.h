@@ -19,7 +19,7 @@ int ATN_RegisterRedirect(int v6, int localPort, void *addr, int addrLen, int dst
 int ATN_LookupRedirect(int v6, int localPort, void *outAddr, int *outLen, int *outPort);
 
 // AVFoundation media routing (loopback HTTP proxy). Free with ATN_FreeString.
-char *ATN_RegisterMedia(char *url, char *cookie);
+char *ATN_RegisterMedia(char *url, char *cookie, int port);
 // Re-binds loopback listeners reclaimed during suspension (call on foreground).
 void ATN_EnsureListeners(void);
 

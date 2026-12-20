@@ -325,6 +325,32 @@ int main(void) {
         close(u);
     }
 
+    // 7b. WebRTC protection: STUN/TURN ports refused outside strict mode
+    //     (even with the tunnel down); other UDP and DNS unaffected; off by
+    //     default after init.
+    init(p4, p6, false, true, false);
+    {
+        int u = socket(AF_INET, SOCK_DGRAM, 0);
+        struct sockaddr_in stun = v4("203.0.113.5", 3478);
+        CHECK(ATNHook_sendto(u, "x", 1, 0, (struct sockaddr *)&stun, sizeof(stun)) == 1,
+              "STUN must pass while STUN blocking is off");
+        ATNSocketPolicySetBlockSTUN(true);
+        int ports[] = {3478, 5349, 19302, 19305, 19309};
+        for (size_t i = 0; i < sizeof(ports) / sizeof(ports[0]); i++) {
+            struct sockaddr_in d = v4("203.0.113.5", ports[i]);
+            errno = 0;
+            CHECK(ATNHook_sendto(u, "x", 1, 0, (struct sockaddr *)&d, sizeof(d)) == -1 && errno == EHOSTUNREACH,
+                  "STUN/TURN port must be blocked");
+        }
+        struct sockaddr_in other = v4("203.0.113.5", 19310);
+        CHECK(ATNHook_sendto(u, "x", 1, 0, (struct sockaddr *)&other, sizeof(other)) == 1, "port 19310 must pass");
+        struct sockaddr_in dns = v4("203.0.113.5", 53);
+        CHECK(ATNHook_sendto(u, "x", 1, 0, (struct sockaddr *)&dns, sizeof(dns)) == 1, "DNS must pass");
+        struct sockaddr_in lan = v4("192.168.1.10", 3478);
+        CHECK(ATNHook_sendto(u, "x", 1, 0, (struct sockaddr *)&lan, sizeof(lan)) == 1, "LAN STUN passes with LAN bypass");
+        close(u);
+    }
+
     // 8. A TCP socket given a destination in sendto is not treated as UDP.
     init(p4, p6, true, true, true);
     {
