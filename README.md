@@ -30,14 +30,18 @@ GitHub의 Releases(배포된 경우) 또는 Actions의 `Build AppTunnel` 실행 
 | 파일 | 용도 |
 | --- | --- |
 | `AppTunnel.dylib` | IPA에 주입하는 본체 |
-| `com.hooray804.apptunnel_<버전>_iphoneos-arm64.deb` | rootless 탈옥 환경용 패키지. UIKit을 쓰는 모든 앱에 로드되며, 앱마다 직접 켜기 전까지는 볼륨 단축 입력만 기다리고 네트워크에는 손대지 않습니다 |
+| `com.hooray804.apptunnel_<버전>_iphoneos-arm64.deb` | rootless 탈옥 환경 또는 Feather 권장 패키지. UIKit을 쓰는 모든 앱에 로드되며, 앱마다 직접 켜기 전까지는 볼륨 단축 입력만 기다리고 네트워크에는 손대지 않습니다 |
 | `THIRD_PARTY_NOTICES.txt` | 포함된 오픈소스 구성 요소의 라이선스 고지 |
 
 ### 2. IPA에 주입하고 서명하기
 
-- **Sideloadly**: `Advanced Options` → `Inject dylibs/frameworks`에 `AppTunnel.dylib` 추가
-- **ESign / Feather**: 서명 화면의 `라이브러리(Dylib) 추가`에서 `AppTunnel.dylib` 선택
-- **LiveContainer**: 대상 앱의 `Tweaks` 폴더에 `AppTunnel.dylib` 복사
+- **Sideloadly**: 복호화된 `.ipa` 로드 → `Advanced Options` → `Tweak Injection`에서 `Inject dylibs/frameworks` 체크 → `+ dylib/deb/bundle`로 `AppTunnel.dylib` 또는 `.deb` 추가 후 설치(또는 `Signing Mode`에서 `Export IPA`로 내보내기)
+- **ESign**: `Files` 탭(`...` → `Import`)으로 `.ipa`와 `AppTunnel.dylib`(또는 `.deb`) 가져오기 → `.ipa` 선택 후 `Import App Library` → `Apps` 탭에서 앱 선택 → `Signature` → `More Settings` → `Add Library`(기본 `Frameworks/` 유지)에서 트윅 파일 선택 후 서명·설치
+- **Feather**: `Library` 탭에서 `.ipa` 가져오기 → 대상 앱 선택 → `Sign(서명)` → `Advanced(고급)` → `Modify(수정)` → `Tweaks(트윅)` → `+`에서 `com.hooray804.apptunnel_<버전>_iphoneos-arm64.deb` 선택 후 `Start Signing(서명 시작)`
+- **LiveContainer** (`.dylib` 전용):
+  - **특정 앱에만 적용 (권장)**: `트윅(Tweaks)` 탭 → 오른쪽 위 `+` → `새 폴더(New folder)`로 폴더 생성(예: `AppTunnel`) → 폴더 안에서 `+` → `트윅 가져오기(Import Tweak)`로 `AppTunnel.dylib` 추가 → `앱(Apps)` 탭에서 대상 앱 길게 누르기 → `설정(Settings)` → `데이터(Data)`의 `트윅 폴더(Tweak Folder)`에서 생성한 폴더 선택 후 실행 (공유 앱으로 전환하기 전에 먼저 지정해야 함)
+  - **모든 앱에 전역 적용**: `트윅(Tweaks)` 탭 최상위(글로벌 폴더)에서 `+` → `트윅 가져오기(Import Tweak)`로 `AppTunnel.dylib` 추가 (AppTunnel은 앱별 기본값이 꺼짐이므로 원하는 앱에서만 켜서 사용 가능)
+- **GitHub Actions (`Inject IPA`)**: 저장소 포크 후 Actions 탭에서 `Inject IPA`를 실행해 복호화된 IPA 링크(`ipa_url`) 또는 저장소 내 파일 경로(`ipa_path`)로 바로 패치된 IPA 생성
 
 설치 이름이 `@rpath/AppTunnel.dylib`이므로 도구가 `Frameworks` 폴더에 넣고 로드 명령을 추가하면 됩니다.
 
