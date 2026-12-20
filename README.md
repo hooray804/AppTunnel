@@ -162,8 +162,8 @@ PersistentKeepalive = 25
 
 `설정 → 정보`에서 `지금 업데이트 확인`을 누르거나 `자동 업데이트 확인`을 켜면, 저장소 `main` 브랜치의 [`control`](https://raw.githubusercontent.com/hooray804/AppTunnel/refs/heads/main/control) 파일에서 `Version:` 값만 받아 현재 버전과 비교합니다.
 
-- 자동 확인은 AppTunnel이 켜진 앱이 화면에 나올 때, 마지막 확인 후 24시간이 지났으면 몇 초 뒤 한 번 실행합니다. 실패하면 1시간 뒤 다시 시도합니다.
-- 새 버전을 찾으면 버전마다 한 번 알림을 띄우고, `정보` 섹션에 `새 버전 받기`가 나타나 릴리스 페이지로 이동합니다. 설치는 직접 해야 합니다(dylib을 다시 주입하거나 deb 설치).
+- 자동 확인은 AppTunnel이 켜진 앱이 화면에 나올 때, 마지막 확인 후 24시간이 지났으면 몇 초 뒤 한 번 실행합니다. 터널(또는 외부 프록시)이 연결된 상태이고 앱이 여전히 화면에 있을 때만 요청하며, 그렇지 않으면 다음에 화면에 나올 때 다시 봅니다. 요청이 실패하면 1시간 뒤 다시 시도합니다.
+- 새 버전을 찾으면 앱이 화면에 있을 때 버전마다 한 번 알림을 띄우고, `정보` 섹션에 `새 버전 받기`가 나타나 릴리스 페이지로 이동합니다. 설치는 직접 해야 합니다(dylib을 다시 주입하거나 deb 설치).
 - 요청은 앱의 다른 요청과 마찬가지로 터널(또는 프록시)을 거치며, 버전 번호 외에는 아무것도 주고받지 않습니다.
 
 ## 진단과 문제 해결
@@ -215,13 +215,13 @@ bash engine/build-engine.sh
 make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
 ```
 
-버전은 `control` 파일의 `Version:` 한 곳에서 관리되며 설정 화면과 진단 리포트에 커밋 해시와 함께 표시됩니다. 릴리스는 `v<Version>` 태그(예: `v1.1.0`, 프리릴리스는 `v1.1.0-beta1`)로 만들며, 태그와 `control`의 버전이 다르면 `Release AppTunnel` 워크플로가 빌드 전에 멈춥니다.
+버전은 `control` 파일의 `Version:` 한 곳에서 관리되며 설정 화면과 진단 리포트에 커밋 해시와 함께 표시됩니다. 릴리스는 `v<Version>` 태그(예: `v1.2.0`, 프리릴리스는 `v1.2.0-beta1`)로 만들며, 태그와 `control`의 버전이 다르면 `Release AppTunnel` 워크플로가 빌드 전에 멈춥니다.
 
 `control`의 버전은 릴리스할 때 올리세요. 자동 업데이트 확인이 `main` 브랜치의 `control`을 보기 때문에, 미리 올려 두면 아직 릴리스되지 않은 버전을 사용자에게 알리게 됩니다.
 
 릴리스 노트는 두 가지 방법으로 쓸 수 있습니다.
 
-- `.github/release-notes/<태그>.md` 파일(예: `.github/release-notes/v1.1.0.md`)을 커밋해 두면 그 내용이 본문이 됩니다. 태그를 푸시해서 릴리스할 때는 이 방법만 쓸 수 있습니다.
+- `.github/release-notes/<태그>.md` 파일(예: `.github/release-notes/v1.2.0.md`)을 커밋해 두면 그 내용이 본문이 됩니다. 태그를 푸시해서 릴리스할 때는 이 방법만 쓸 수 있습니다.
 - Actions에서 `Release AppTunnel`을 직접 실행할 때 `release_notes` 칸에 적을 수 있습니다(Markdown, 줄바꿈은 `\n`). 위 파일이 있으면 파일이 우선합니다.
 
 `generate_notes`(기본 켜짐)를 켜 두면 GitHub이 만든 변경 목록이 본문 뒤에 붙습니다.
