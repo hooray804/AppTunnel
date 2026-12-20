@@ -28,7 +28,7 @@ NSString *const ATNModeSOCKS5 = @"socks5";
 #ifdef ATN_VERSION_RAW
 #define ATN_VERSION ATN_STR(ATN_VERSION_RAW)
 #else
-#define ATN_VERSION "1.0.1"
+#define ATN_VERSION "1.1.0"
 #endif
 #ifdef ATN_COMMIT_RAW
 #define ATN_COMMIT ATN_STR(ATN_COMMIT_RAW)
@@ -164,6 +164,8 @@ BOOL ATNSettingMediaRouting(void) { return BoolPref(@"mediaRouting", YES); }
 void ATNSetSettingMediaRouting(BOOL enabled) { SavePref(@"mediaRouting", @(enabled)); }
 
 BOOL ATNSettingDebugLog(void) { return BoolPref(@"debugLog", NO); }
+BOOL ATNSettingUpdateCheck(void) { return BoolPref(@"updateCheck", NO); }
+void ATNSetSettingUpdateCheck(BOOL enabled) { SavePref(@"updateCheck", @(enabled)); }
 void ATNSetSettingDebugLog(BOOL enabled) { SavePref(@"debugLog", @(enabled)); }
 
 BOOL ATNSettingFloatingButton(void) { return BoolPref(@"floatingButton", NO); }
@@ -1801,6 +1803,7 @@ static void ATNEntryPoint(void) {
         gMediaRouting = ATNSettingMediaRouting();
         gDebugLog = ATNSettingDebugLog();
         if (gDebugLog) ATNDebugLogInstall();
+        ATNUpdateInstallAutoCheck(); // checks only when the user turned it on
 
         // A selected profile that is gone or unreadable is a configuration
         // error: block rather than silently fall back to other settings.

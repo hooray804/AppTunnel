@@ -128,6 +128,7 @@ PersistentKeepalive = 25
 | WebRTC 차단 | 켜짐 | 웹뷰의 WebRTC와 STUN 포트를 막습니다. 웹 화상통화가 필요하면 끄세요 |
 | 미디어(AVPlayer) 터널링 | 켜짐 | WireGuard 모드에서 시스템 플레이어가 받는 영상·음악(HLS 포함)도 터널로 보냅니다. 켜 두면 AirPlay로 넘긴 영상이 재생되지 않을 수 있습니다 |
 | 연결 기록 (디버그) | 꺼짐 | 앱이 접속하는 주소를 이번 실행 동안 메모리에 기록합니다. 아래 [연결 기록](#연결-기록-디버그) 참고 |
+| 자동 업데이트 확인 | 꺼짐 | 하루 한 번 새 버전이 있는지 확인합니다. 아래 [업데이트 확인](#업데이트-확인) 참고 |
 
 플로팅 버튼을 뺀 모든 항목은 앱을 다시 실행해야 적용됩니다.
 
@@ -153,6 +154,14 @@ PersistentKeepalive = 25
 - **안전 모드**: AppTunnel이 켜진 상태에서 앱이 연속 두 번 시작 직후 종료되면, 다음 실행은 확장 라우팅·미디어 터널링·웹뷰 연동 없이 시작하고 화면에 알립니다. 정상 실행 후 자동으로 해제됩니다.
 - **다른 트윅과의 공존**: 이미 같은 함수를 후킹한 트윅이 있으면 그 위에 연결하고, 재귀 호출을 막습니다.
 
+## 업데이트 확인
+
+`설정 → 정보`에서 `지금 업데이트 확인`을 누르거나 `자동 업데이트 확인`을 켜면, 저장소 `main` 브랜치의 [`control`](https://raw.githubusercontent.com/hooray804/AppTunnel/refs/heads/main/control) 파일에서 `Version:` 값만 받아 현재 버전과 비교합니다.
+
+- 자동 확인은 AppTunnel이 켜진 앱이 화면에 나올 때, 마지막 확인 후 24시간이 지났으면 몇 초 뒤 한 번 실행합니다. 실패하면 1시간 뒤 다시 시도합니다.
+- 새 버전을 찾으면 버전마다 한 번 알림을 띄우고, `정보` 섹션에 `새 버전 받기`가 나타나 릴리스 페이지로 이동합니다. 설치는 직접 해야 합니다(dylib을 다시 주입하거나 deb 설치).
+- 요청은 앱의 다른 요청과 마찬가지로 터널(또는 프록시)을 거치며, 버전 번호 외에는 아무것도 주고받지 않습니다.
+
 ## 진단과 문제 해결
 
 설정 화면의 `연결 진단 실행`은 터널 DNS와 HTTPS 연결을 확인하고, `상세 진단 리포트 보기`는 아래 같은 리포트를 보여줍니다(복사 가능). 문제를 제보할 때 리포트를 함께 붙여 주세요.
@@ -175,11 +184,17 @@ PersistentKeepalive = 25
 - **영상이 재생되지 않아요**: `확장 라우팅`과 `미디어 터널링`이 켜져 있는지 확인하세요. AirPlay 재생만 안 된다면 미디어 터널링을 꺼야 합니다.
 - **한동안 쓰다 보면 연결이 끊겨요**: 대부분 자동 복구되지만, 계속 안 되면 `터널 소켓 수동 재바인딩`을 누르고 리포트를 제보해 주세요.
 
+## 알려진 한계
+
+- **웹뷰용 로컬 프록시에는 인증이 없습니다.** WebKit은 프록시에 인증 정보를 보내지 않아서(SOCKS5는 "인증 없음"만 제안하고, HTTP CONNECT는 `Proxy-Authorization`을 빼고 보냄) `WKWebView`용 로컬 프록시는 인증 없이 열려 있습니다. 앱의 다른 요청이 쓰는 로컬 프록시는 실행마다 새로 만든 임의의 인증 정보로 보호됩니다. 이 포트는 `127.0.0.1`에만 열리지만, 앱이 실행 중일 때 같은 기기의 다른 앱이 포트를 찾아내면 이 터널을 거쳐 접속할 수 있습니다. 여기에는 WireGuard 서버 뒤의 사설망도 포함됩니다. iOS에서는 접속한 쪽이 어느 앱인지 확인할 방법이 없어 막지 않았습니다. 신뢰하지 않는 앱이 설치된 기기에서 사설망이 연결된 WireGuard 서버를 쓴다면, 서버 쪽에서 이 클라이언트가 접근할 수 있는 범위를 제한하세요.
+- 앱 밖의 시스템 프로세스가 처리하는 통신(푸시 알림, iCloud 등)은 터널을 지나지 않습니다. 자세한 내용은 [어떤 트래픽이 터널을 지나나](#어떤-트래픽이-터널을-지나나)를 참고하세요.
+
 ## 개인정보
 
 - AppTunnel은 분석·추적 코드를 포함하지 않으며 개발자에게 어떤 데이터도 보내지 않습니다.
 - 사용자가 진단 버튼을 누를 때만 터널을 통해 `www.cloudflare.com/cdn-cgi/trace`(출구 IP·국가)와 `www.google.com/generate_204`(HTTPS 연결 확인)에 접속합니다.
 - 연결 기록은 직접 켰을 때만 동작하며, 메모리에만 남고 어디로도 보내지 않습니다.
+- 업데이트 확인은 직접 누르거나 자동 확인을 켰을 때만 `raw.githubusercontent.com`에서 `control` 파일을 받습니다.
 - 앱과 엔진 사이의 로컬 프록시는 `127.0.0.1`에만 열리며, 실행할 때마다 새로 만든 임의의 인증 정보로 보호됩니다.
 
 ## 직접 빌드하기
@@ -195,7 +210,16 @@ bash engine/build-engine.sh
 make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
 ```
 
-버전은 `control` 파일의 `Version:` 한 곳에서 관리되며 설정 화면과 진단 리포트에 커밋 해시와 함께 표시됩니다. 릴리스는 `v<Version>` 태그(예: `v1.0.1`, 프리릴리스는 `v1.0.1-beta1`)로 만들며, 태그와 `control`의 버전이 다르면 `Release AppTunnel` 워크플로가 빌드 전에 멈춥니다.
+버전은 `control` 파일의 `Version:` 한 곳에서 관리되며 설정 화면과 진단 리포트에 커밋 해시와 함께 표시됩니다. 릴리스는 `v<Version>` 태그(예: `v1.1.0`, 프리릴리스는 `v1.1.0-beta1`)로 만들며, 태그와 `control`의 버전이 다르면 `Release AppTunnel` 워크플로가 빌드 전에 멈춥니다.
+
+`control`의 버전은 릴리스할 때 올리세요. 자동 업데이트 확인이 `main` 브랜치의 `control`을 보기 때문에, 미리 올려 두면 아직 릴리스되지 않은 버전을 사용자에게 알리게 됩니다.
+
+릴리스 노트는 두 가지 방법으로 쓸 수 있습니다.
+
+- `.github/release-notes/<태그>.md` 파일(예: `.github/release-notes/v1.1.0.md`)을 커밋해 두면 그 내용이 본문이 됩니다. 태그를 푸시해서 릴리스할 때는 이 방법만 쓸 수 있습니다.
+- Actions에서 `Release AppTunnel`을 직접 실행할 때 `release_notes` 칸에 적을 수 있습니다(Markdown, 줄바꿈은 `\n`). 위 파일이 있으면 파일이 우선합니다.
+
+`generate_notes`(기본 켜짐)를 켜 두면 GitHub이 만든 변경 목록이 본문 뒤에 붙습니다.
 
 테스트:
 
@@ -205,6 +229,7 @@ go vet ./... && go test -race ./...     # 실제 WireGuard 두 개를 이어 붙
 cd ..
 cc -std=c11 -fsanitize=address,undefined -Isrc tests/socket_policy_test.c src/ATNSocketPolicy.c -lpthread -o /tmp/sp && /tmp/sp
 cc -std=c11 -fsanitize=address,undefined -Isrc tests/volume_sequence_test.c src/ATNVolumeSequence.c -o /tmp/vs && /tmp/vs
+cc -std=c11 -fsanitize=address,undefined -Isrc tests/version_test.c src/ATNVersion.c -o /tmp/vt && /tmp/vt
 ```
 
 Go 의존성을 바꿨다면 `engine/`에서 `go run ./tools/notices`로 `THIRD_PARTY_NOTICES.txt`를 다시 만드세요. CI가 최신 여부를 검사합니다.
@@ -228,6 +253,8 @@ AppTunnel/
 ├── src/                          # Objective-C++ 트윅
 │   ├── ATNCore.h / .mm           # 런타임 후킹, 키체인·프로필, 상태·진단
 │   ├── ATNDebugLog.mm            # 연결 기록 (디버그)
+│   ├── ATNUpdate.mm              # 업데이트 확인
+│   ├── ATNVersion.h / .c         # 버전 비교, control 파싱
 │   ├── ATNSocketHooks.h / .mm    # 앱 이미지 한정 소켓 함수 재바인딩
 │   ├── ATNSocketPolicy.h / .c    # 소켓 리다이렉트·UDP 차단 정책
 │   ├── ATNTriggerManager.h / .mm # 볼륨 버튼 단축 입력, 플로팅 버튼

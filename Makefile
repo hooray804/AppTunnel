@@ -16,6 +16,8 @@ ATN_DEFINES = -DATN_VERSION_RAW=$(ATN_VERSION) -DATN_COMMIT_RAW=$(ATN_COMMIT)
 AppTunnel_FILES = \
 	src/ATNCore.mm \
 	src/ATNDebugLog.mm \
+	src/ATNUpdate.mm \
+	src/ATNVersion.c \
 	src/ATNSocketHooks.mm \
 	src/ATNSocketPolicy.c \
 	src/ATNTriggerManager.mm \

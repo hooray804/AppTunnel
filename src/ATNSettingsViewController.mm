@@ -158,6 +158,13 @@ static NSString *ATNFormatBytes(long long b) {
 @property(nonatomic, copy, nullable) NSDictionary *wgSummary;
 @property(nonatomic, copy) NSArray<NSDictionary *> *profiles;
 @property(nonatomic, strong) UISwitch *debugSwitch;
+@property(nonatomic, strong) UISwitch *updateSwitch;
+@property(nonatomic, copy, nullable) NSString *updateStatus;
+// Keychain-backed values the table asks for on every layout pass; read once
+// per reload instead (each read is an XPC round trip to securityd).
+@property(nonatomic, copy, nullable) NSString *selectedProfileID;
+@property(nonatomic, copy, nullable) NSString *selectedProfileName;
+@property(nonatomic) ATNVaultSharing vaultSharing;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *checks;
 @property(nonatomic, copy, nullable) NSString *countrySummary;
 @property(nonatomic, copy, nullable) NSString *diagSummary;
@@ -201,6 +208,7 @@ static NSString *ATNFormatBytes(long long b) {
     self.webRTCSwitch = [self makeSwitch:ATNSettingWebRTCBlock() action:@selector(compatSwitchChanged:)];
     self.mediaSwitch = [self makeSwitch:ATNSettingMediaRouting() action:@selector(compatSwitchChanged:)];
     self.debugSwitch = [self makeSwitch:ATNSettingDebugLog() action:@selector(debugLogChanged:)];
+    self.updateSwitch = [self makeSwitch:ATNSettingUpdateCheck() action:@selector(updateCheckChanged:)];
     self.profiles = @[];
 
     self.modeControl = [[UISegmentedControl alloc] initWithItems:@[@"WireGuard", @"HTTP", @"HTTPS", @"SOCKS5"]];
@@ -302,6 +310,10 @@ static NSString *ATNFormatBytes(long long b) {
 - (void)reloadAll {
     self.wgSummary = ATNStoredWGConfigSummary();
     self.profiles = ATNListProfiles(NULL);
+    self.selectedProfileID = ATNSelectedProfileID();
+    self.selectedProfileName = self.selectedProfileID ? ATNSelectedProfileName() : nil;
+    self.vaultSharing = ATNCurrentVaultSharing();
+    self.updateSwitch.on = ATNSettingUpdateCheck();
     self.debugSwitch.on = ATNSettingDebugLog();
     self.enabledSwitch.on = ATNSettingEnabled();
     self.webViewSwitch.on = ATNSettingWebViewProxy();
@@ -632,12 +644,11 @@ static NSString *ATNFormatBytes(long long b) {
 
 - (NSString *)profilesFooter {
     NSMutableArray<NSString *> *parts = [NSMutableArray array];
-    NSString *pid = ATNSelectedProfileID();
-    if (pid && !ATNSelectedProfileName()) {
+    if (self.selectedProfileID && !self.selectedProfileName) {
         [parts addObject:@"⚠︎ 선택한 프로필을 찾을 수 없어 연결이 차단됩니다. 다른 항목을 고르세요."];
     }
     [parts addObject:@"프로필에 WireGuard 또는 프록시 설정을 저장해 두고 앱마다 골라 쓸 수 있습니다. 어떤 항목을 쓸지는 앱마다 따로 정해지고, 앱을 다시 실행하면 적용됩니다. 밀어서 이름을 바꾸거나 삭제할 수 있습니다."];
-    switch (ATNCurrentVaultSharing()) {
+    switch (self.vaultSharing) {
         case ATNVaultSharingShared:
             [parts addObject:@"이 앱의 키체인은 같은 인증서로 서명한 다른 앱(또는 LiveContainer 안의 앱)과 공유됩니다. 프로필 목록과 '이 앱의 연결 설정'의 WireGuard 설정·프록시 비밀번호가 그 앱들과 함께 쓰이므로, 앱마다 다른 서버를 쓰려면 프로필을 고르세요."];
             break;
@@ -778,6 +789,59 @@ static NSString *ATNFormatBytes(long long b) {
         [self reloadAll];
     }]];
     [self presentViewController:ac animated:YES completion:nil];
+}
+
+#pragma mark - Updates
+
+- (NSString *)lastCheckedText {
+    NSDate *checked = ATNUpdateLastChecked();
+    if (!checked) return [NSString stringWithFormat:@"현재 %@", ATNVersionString];
+    NSDateFormatter *f = [NSDateFormatter new];
+    f.dateStyle = NSDateFormatterShortStyle;
+    f.timeStyle = NSDateFormatterShortStyle;
+    return [NSString stringWithFormat:@"최신 버전입니다 · %@ 확인", [f stringFromDate:checked]];
+}
+
+- (void)updateCheckChanged:(UISwitch *)sw {
+    ATNSetSettingUpdateCheck(sw.on);
+    if (sw.on && !ATNUpdateLastChecked()) [self checkForUpdateNow];
+}
+
+- (void)checkForUpdateNow {
+    self.updateStatus = @"확인 중…";
+    [self reloadAboutUpdateRow];
+    __weak ATNSettingsViewController *weakSelf = self;
+    ATNCheckForUpdate(^(NSString *latest, NSString *error) {
+        ATNSettingsViewController *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.updateStatus = latest ? nil : (error ?: @"확인하지 못했습니다.");
+        [strongSelf reloadAboutUpdateRow];
+        if (latest && ATNUpdateAvailable()) {
+            UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"AppTunnel %@", latest]
+                                                                        message:[NSString stringWithFormat:@"새 버전이 있습니다 (현재 %@). 릴리스 페이지에서 받을 수 있습니다.", ATNVersionString]
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+            [ac addAction:[UIAlertAction actionWithTitle:@"나중에" style:UIAlertActionStyleCancel handler:nil]];
+            [ac addAction:[UIAlertAction actionWithTitle:@"릴리스 열기" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                (void)a;
+                [strongSelf openReleases];
+            }]];
+            [strongSelf presentViewController:ac animated:YES completion:nil];
+        } else if (latest) {
+            ATNShowToast(@"최신 버전입니다");
+        }
+    });
+}
+
+- (void)reloadAboutUpdateRow {
+    NSIndexPath *ip = [NSIndexPath indexPathForRow:2 inSection:ATNSectionAbout];
+    if ([self.tableView numberOfSections] > ATNSectionAbout) {
+        [self.tableView reloadRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationNone];
+    }
+}
+
+- (void)openReleases {
+    NSURL *url = [NSURL URLWithString:ATNReleasesURL];
+    if (url) [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
 }
 
 #pragma mark - Debug Log
@@ -944,7 +1008,7 @@ static NSString *ATNFormatBytes(long long b) {
         case ATNSectionCompatibility: return 5;
         case ATNSectionLeakProtection: return 2;
         case ATNSectionDiagnostics: return (NSInteger)[self diagnosticsRows].count;
-        case ATNSectionAbout: return 3;
+        case ATNSectionAbout: return 5;
         default: return 0;
     }
 }
@@ -976,11 +1040,12 @@ static NSString *ATNFormatBytes(long long b) {
                @"• 푸시 알림, iCloud 같은 시스템 프로세스의 통신은 앱 단위로 터널링할 수 없습니다.";
     }
     if (section == ATNSectionAbout) {
-        return @"어느 화면에서든 볼륨 업 → 다운 → 업 → 다운을 누르면 이 설정을 열 수 있습니다.";
+        return @"자동 업데이트 확인을 켜면 AppTunnel이 켜진 앱에서 하루 한 번 GitHub의 최신 버전 번호만 확인하고, 새 버전이 있으면 한 번 알려 줍니다.\n\n"
+               @"어느 화면에서든 볼륨 업 → 다운 → 업 → 다운을 누르면 이 설정을 열 수 있습니다.";
     }
     if (section == ATNSectionProfiles) return [self profilesFooter];
     if (section == ATNSectionProfileOrServer) {
-        NSString *name = ATNSelectedProfileName();
+        NSString *name = self.selectedProfileName;
         return name ? [NSString stringWithFormat:@"여기서 바꾼 내용은 '%@' 프로필에 저장되며, 이 프로필을 쓰는 다른 앱에도 함께 적용됩니다.", name] : nil;
     }
     if (section == ATNSectionDiagnostics && [[self diagnosticsRows] containsObject:@"debug"]) {
@@ -1017,7 +1082,7 @@ static NSString *ATNFormatBytes(long long b) {
             break;
         }
         case ATNSectionProfiles: {
-            NSString *selected = ATNSelectedProfileID();
+            NSString *selected = self.selectedProfileID;
             NSInteger n = (NSInteger)self.profiles.count;
             if (indexPath.row == 0) {
                 cell.textLabel.text = @"이 앱의 연결 설정";
@@ -1193,6 +1258,19 @@ static NSString *ATNFormatBytes(long long b) {
                 cell.imageView.image = [UIImage systemImageNamed:@"info.circle"];
                 cell.imageView.tintColor = UIColor.secondaryLabelColor;
             } else if (indexPath.row == 1) {
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+                cell.textLabel.text = @"자동 업데이트 확인";
+                cell.detailTextLabel.text = @"하루 한 번 새 버전이 있는지 확인";
+                cell.accessoryView = self.updateSwitch;
+            } else if (indexPath.row == 2) {
+                BOOL available = ATNUpdateAvailable();
+                cell.textLabel.text = available ? [NSString stringWithFormat:@"새 버전 %@ 받기", ATNUpdateLatestVersion()] : @"지금 업데이트 확인";
+                cell.textLabel.textColor = available ? UIColor.systemGreenColor : UIColor.systemBlueColor;
+                cell.detailTextLabel.text = self.updateStatus ?: [self lastCheckedText];
+                cell.imageView.image = [UIImage systemImageNamed:available ? @"arrow.down.circle.fill" : @"arrow.triangle.2.circlepath"];
+                cell.imageView.tintColor = available ? UIColor.systemGreenColor : UIColor.systemBlueColor;
+                if (available) cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            } else if (indexPath.row == 3) {
                 cell.textLabel.text = @"오픈소스 라이선스";
                 cell.detailTextLabel.text = @"wireguard-go, gVisor, Go 등 포함된 구성 요소의 고지";
                 cell.imageView.image = [UIImage systemImageNamed:@"doc.plaintext"];
@@ -1253,12 +1331,15 @@ static NSString *ATNFormatBytes(long long b) {
         if (indexPath.row == 0) {
             UIPasteboard.generalPasteboard.string = [NSString stringWithFormat:@"AppTunnel %@", ATNVersionDisplayString()];
             ATNShowToast(@"버전 정보를 복사했습니다");
-        } else if (indexPath.row == 1) {
+        } else if (indexPath.row == 2) {
+            if (ATNUpdateAvailable()) [self openReleases];
+            else [self checkForUpdateNow];
+        } else if (indexPath.row == 3) {
             NSString *text = [NSString stringWithFormat:@"AppTunnel %@\n\n%@", ATNVersionDisplayString(), ATNThirdPartyNoticesText()];
             ATNReportViewController *vc = [[ATNReportViewController alloc] initWithTitle:@"오픈소스 라이선스" text:text];
             UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
             [self presentViewController:nav animated:YES completion:nil];
-        } else {
+        } else if (indexPath.row == 4) {
             NSURL *url = [NSURL URLWithString:kATNRepositoryURL];
             if (url) [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
         }

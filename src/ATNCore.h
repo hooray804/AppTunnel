@@ -104,6 +104,17 @@ ATNVaultSharing ATNCurrentVaultSharing(void);
 // Why traffic is blocked this launch, when the user can fix it; else nil.
 NSString *_Nullable ATNBlockReason(void);
 
+// Optional update check against the control file on the main branch.
+FOUNDATION_EXPORT NSString *const ATNReleasesURL;
+BOOL ATNSettingUpdateCheck(void);
+void ATNSetSettingUpdateCheck(BOOL enabled);
+NSString *_Nullable ATNUpdateLatestVersion(void); // last version seen, if any
+NSDate *_Nullable ATNUpdateLastChecked(void);
+BOOL ATNUpdateAvailable(void);
+// completion runs on the main queue with the latest version or an error text.
+void ATNCheckForUpdate(void (^_Nullable completion)(NSString *_Nullable latest, NSString *_Nullable error));
+void ATNUpdateInstallAutoCheck(void);
+
 // Debug connection log (in memory, this launch only; applies from next launch)
 BOOL ATNSettingDebugLog(void);
 void ATNSetSettingDebugLog(BOOL enabled);
