@@ -83,7 +83,7 @@ func registerMedia(rawURL, cookie string, port int) (string, error) {
 	if err != nil || !isMediaScheme(u) {
 		return "", errors.New("not an http(s) URL")
 	}
-	id, err := mediaRegistry.register(u, cookie)
+	id, err := mediaRegistry.register(u, parseMediaCookies(cookie))
 	if err != nil {
 		return "", err
 	}

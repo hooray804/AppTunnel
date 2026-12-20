@@ -1183,10 +1183,26 @@ static NSURL *RouteMediaURL(NSURL *url, NSDictionary *options) {
     if (ATNHostIsLocal(url.host)) return nil;
     NSURL *routed = nil;
     if (gMediaPort > 0) {
+        // The cookies go over with their domain, path and Secure flag so the
+        // proxy sends each only where cookie rules allow: a playlist can
+        // point at other hosts and at plain-HTTP URLs.
         NSString *cookie = nil;
         id cookies = [options isKindOfClass:NSDictionary.class] ? options[@"AVURLAssetHTTPCookiesKey"] : nil;
         if ([cookies isKindOfClass:NSArray.class] && [(NSArray *)cookies count]) {
-            cookie = [NSHTTPCookie requestHeaderFieldsWithCookies:cookies][@"Cookie"];
+            NSMutableArray *list = [NSMutableArray array];
+            for (NSHTTPCookie *c in (NSArray *)cookies) {
+                if (![c isKindOfClass:NSHTTPCookie.class] || !c.name.length) continue;
+                [list addObject:@{
+                    @"name": c.name,
+                    @"value": c.value ?: @"",
+                    @"domain": c.domain ?: @"",
+                    @"path": c.path ?: @"/",
+                    @"secure": @(c.isSecure),
+                    @"expires": @(c.expiresDate ? (long long)c.expiresDate.timeIntervalSince1970 : 0),
+                }];
+            }
+            NSData *json = list.count ? [NSJSONSerialization dataWithJSONObject:list options:0 error:NULL] : nil;
+            if (json) cookie = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
         }
         const char *raw = url.absoluteString.UTF8String;
         char *local = raw ? ATN_RegisterMedia((char *)raw, (char *)(cookie.UTF8String ?: ""), gMediaPort) : NULL;

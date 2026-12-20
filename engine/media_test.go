@@ -102,7 +102,7 @@ func TestMediaProxyEndToEnd(t *testing.T) {
 	port = srv.port
 
 	originURL, _ := url.Parse(origin.URL + "/hls/master.m3u8")
-	id, err := table.register(originURL, "session=s3cr3t")
+	id, err := table.register(originURL, []mediaCookie{{Name: "session", Value: "s3cr3t"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,8 +128,8 @@ func TestMediaProxyEndToEnd(t *testing.T) {
 	if resp.StatusCode != 200 || gotCookie != "session=s3cr3t" {
 		t.Fatalf("master: status %d cookie %q", resp.StatusCode, gotCookie)
 	}
-	if gotEncoding != "" {
-		t.Fatalf("Accept-Encoding forwarded to origin: %q", gotEncoding)
+	if gotEncoding != "identity" {
+		t.Fatalf("origin saw Accept-Encoding %q, want identity", gotEncoding)
 	}
 	variant := strings.TrimSpace(strings.Split(body, "\n")[2])
 	prefix := "http://127.0.0.1:" + strconv.Itoa(port) + "/m/" + id + "/"
@@ -180,7 +180,7 @@ func TestMediaProxyWithoutTunnelFails(t *testing.T) {
 	mp := &mediaProxy{table: table, port: func() int { return 1 },
 		tunnel: func(time.Duration) *Tunnel { return nil }, wait: time.Millisecond}
 	u, _ := url.Parse("https://example.com/a.mp4")
-	id, _ := table.register(u, "")
+	id, _ := table.register(u, nil)
 	rec := httptest.NewRecorder()
 	mp.ServeHTTP(rec, httptest.NewRequest("GET", "/m/"+id+"/", nil))
 	if rec.Code != http.StatusBadGateway {
@@ -213,9 +213,9 @@ func TestRegisterMediaUsesHostReservedPort(t *testing.T) {
 func TestMediaTableBounded(t *testing.T) {
 	mt := newMediaTable()
 	u, _ := url.Parse("https://media.test/a.m3u8")
-	first, _ := mt.register(u, "")
+	first, _ := mt.register(u, nil)
 	for i := 0; i < mediaTableHardLimit+100; i++ {
-		if _, err := mt.register(u, ""); err != nil {
+		if _, err := mt.register(u, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

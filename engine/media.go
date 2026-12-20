@@ -3,10 +3,12 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -41,8 +43,80 @@ const (
 
 type mediaEntry struct {
 	origin  *url.URL
-	cookie  string
+	cookies []mediaCookie
 	created time.Time
+}
+
+// mediaCookie is one of the cookies the app gave the asset
+// (AVURLAssetHTTPCookiesKey), with the attributes that decide where it may
+// be sent. AVFoundation applies cookie rules to them; so does the proxy,
+// because a playlist can point at other hosts (ad and tracking servers,
+// third-party CDNs) and at plain-HTTP URLs.
+type mediaCookie struct {
+	Name    string `json:"name"`
+	Value   string `json:"value"`
+	Domain  string `json:"domain"`  // ".example.com" for domain cookies, else host-only
+	Path    string `json:"path"`    // "/" if empty
+	Secure  bool   `json:"secure"`  // only over https
+	Expires int64  `json:"expires"` // unix seconds; 0 for session cookies
+}
+
+// parseMediaCookies reads the JSON array the host passes; anything else
+// yields no cookies.
+func parseMediaCookies(s string) []mediaCookie {
+	if s == "" {
+		return nil
+	}
+	var cs []mediaCookie
+	if json.Unmarshal([]byte(s), &cs) != nil {
+		return nil
+	}
+	return cs
+}
+
+// cookieHeader returns the Cookie header for a request to u (RFC 6265
+// domain-, path- and secure-matching), or "".
+func (e *mediaEntry) cookieHeader(u *url.URL) string {
+	if len(e.cookies) == 0 {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	now := time.Now().Unix()
+	var b strings.Builder
+	for _, c := range e.cookies {
+		if c.Name == "" || (c.Secure && u.Scheme != "https") || (c.Expires > 0 && c.Expires < now) {
+			continue
+		}
+		domain := strings.ToLower(c.Domain)
+		if domain == "" {
+			domain = strings.ToLower(e.origin.Hostname())
+		}
+		if strings.HasPrefix(domain, ".") {
+			if host != domain[1:] && !strings.HasSuffix(host, domain) {
+				continue
+			}
+		} else if host != domain {
+			continue
+		}
+		cp := c.Path
+		if cp == "" {
+			cp = "/"
+		}
+		if path != cp && !(strings.HasPrefix(path, cp) && (strings.HasSuffix(cp, "/") || path[len(cp)] == '/')) {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(c.Name)
+		b.WriteByte('=')
+		b.WriteString(c.Value)
+	}
+	return b.String()
 }
 
 type mediaTable struct {
@@ -53,7 +127,7 @@ type mediaTable struct {
 func newMediaTable() *mediaTable { return &mediaTable{m: make(map[string]*mediaEntry)} }
 
 // register stores origin and returns its id.
-func (mt *mediaTable) register(origin *url.URL, cookie string) (string, error) {
+func (mt *mediaTable) register(origin *url.URL, cookies []mediaCookie) (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
@@ -83,7 +157,7 @@ func (mt *mediaTable) register(origin *url.URL, cookie string) (string, error) {
 			delete(mt.m, oldestKey)
 		}
 	}
-	mt.m[id] = &mediaEntry{origin: origin, cookie: cookie, created: now}
+	mt.m[id] = &mediaEntry{origin: origin, cookies: cookies, created: now}
 	return id, nil
 }
 
@@ -125,6 +199,20 @@ func isPlaylist(target *url.URL, contentType string) bool {
 		return true
 	}
 	return strings.HasSuffix(strings.ToLower(target.Path), ".m3u8")
+}
+
+// mayBePlaylist reports whether a response not labeled as a playlist could
+// still be one (servers send HLS as text/plain or octet-stream). Media
+// types are never inspected.
+func mayBePlaylist(contentType string) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	return ct == "" || strings.HasPrefix(ct, "text/") ||
+		strings.HasPrefix(ct, "application/octet-stream") || strings.HasPrefix(ct, "binary/octet-stream")
+}
+
+func looksLikePlaylist(head []byte) bool {
+	head = bytes.TrimPrefix(head, []byte("\xEF\xBB\xBF"))
+	return bytes.HasPrefix(head, []byte("#EXTM3U"))
 }
 
 // rewritePlaylist points every http(s) URI of an HLS playlist (resolved
@@ -237,7 +325,23 @@ func (mp *mediaProxy) client(t *Tunnel) *http.Client {
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
-	c := &http.Client{Transport: tr}
+	c := &http.Client{
+		Transport: tr,
+		// Cookies are chosen again for each redirect target instead of
+		// carrying the first hop's Cookie header along.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			req.Header.Del("Cookie")
+			if e, ok := req.Context().Value(mediaEntryKey{}).(*mediaEntry); ok {
+				if h := e.cookieHeader(req.URL); h != "" {
+					req.Header.Set("Cookie", h)
+				}
+			}
+			return nil
+		},
+	}
 	mp.clients[t] = c
 	return c
 }
@@ -273,7 +377,7 @@ func (mp *mediaProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), nil)
+	out, err := http.NewRequestWithContext(context.WithValue(r.Context(), mediaEntryKey{}, entry), r.Method, target.String(), nil)
 	if err != nil {
 		http.Error(w, "bad target", http.StatusBadGateway)
 		return
@@ -285,15 +389,16 @@ func (mp *mediaProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out.Header.Del(h)
 	}
 	out.Header.Del("Host")
-	// Always ask for identity encoding: a playlist served at a URL without
-	// .m3u8 could otherwise come back compressed, escape rewriting and let
-	// its segments load from the real IP. Media segments are not compressed.
-	out.Header.Del("Accept-Encoding")
+	// Ask for identity encoding explicitly (no header means any coding is
+	// acceptable): playlists must be readable to be rewritten. Media
+	// segments are not compressed anyway.
+	out.Header.Set("Accept-Encoding", "identity")
 	if strings.HasSuffix(strings.ToLower(target.Path), ".m3u8") {
 		out.Header.Del("Range") // the playlist is rewritten as a whole
 	}
-	if entry.cookie != "" && out.Header.Get("Cookie") == "" {
-		out.Header.Set("Cookie", entry.cookie)
+	out.Header.Del("Cookie")
+	if h := entry.cookieHeader(target); h != "" {
+		out.Header.Set("Cookie", h)
 	}
 
 	dstPort, _ := strconv.Atoi(target.Port())
@@ -327,19 +432,62 @@ func (mp *mediaProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if resp.Request != nil && resp.Request.URL != nil {
 		final = resp.Request.URL // relative playlist URIs resolve against redirects
 	}
-	if isPlaylist(final, resp.Header.Get("Content-Type")) && resp.StatusCode == http.StatusOK &&
-		resp.Header.Get("Content-Encoding") == "" {
-		body, err := io.ReadAll(io.LimitReader(resp.Body, maxPlaylistBytes+1))
-		if err != nil || len(body) > maxPlaylistBytes {
+	// A playlist that reached the player unrewritten would make it fetch
+	// segments and keys directly, from the real IP. So playlists are
+	// recognized by content too, a partial (Range) playlist is fetched again
+	// whole, compressed ones are decoded, and ones that cannot be decoded
+	// are refused rather than passed through.
+	var body io.Reader = resp.Body
+	playlist := isPlaylist(final, resp.Header.Get("Content-Type"))
+	if !playlist && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) &&
+		mayBePlaylist(resp.Header.Get("Content-Type")) && resp.Header.Get("Content-Encoding") == "" {
+		br := bufio.NewReaderSize(resp.Body, 512)
+		head, _ := br.Peek(10)
+		playlist = looksLikePlaylist(head)
+		body = br
+	}
+	if playlist && resp.StatusCode == http.StatusPartialContent {
+		_ = resp.Body.Close()
+		out.Header.Del("Range")
+		if resp, err = mp.client(tun).Do(out); err != nil {
+			mediaErr = err
+			http.Error(w, "upstream error", http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		lh.setDetail("", "", resp.StatusCode)
+		body = resp.Body
+		if resp.Request != nil && resp.Request.URL != nil {
+			final = resp.Request.URL
+		}
+	}
+	if playlist && resp.StatusCode == http.StatusOK {
+		switch strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding"))) {
+		case "", "identity":
+		case "gzip", "x-gzip":
+			zr, err := gzip.NewReader(body)
+			if err != nil {
+				http.Error(w, "playlist unavailable", http.StatusBadGateway)
+				return
+			}
+			defer zr.Close()
+			body = zr
+		default:
+			http.Error(w, "playlist encoding not supported", http.StatusBadGateway)
+			return
+		}
+		data, err := io.ReadAll(io.LimitReader(body, maxPlaylistBytes+1))
+		if err != nil || len(data) > maxPlaylistBytes {
 			http.Error(w, "playlist unavailable", http.StatusBadGateway)
 			return
 		}
 		port := mp.port()
-		rewritten := rewritePlaylist(body, final, func(u *url.URL) string { return mediaLocalURL(port, id, u) })
+		rewritten := rewritePlaylist(data, final, func(u *url.URL) string { return mediaLocalURL(port, id, u) })
 		copyResponseHeaders(w.Header(), resp.Header)
 		w.Header().Del("Content-Length")
 		w.Header().Del("Content-Range")
 		w.Header().Del("Accept-Ranges")
+		w.Header().Del("Content-Encoding")
 		w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusOK)
@@ -347,7 +495,7 @@ func (mp *mediaProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write(rewritten)
 		}
 		if downCtr != nil {
-			downCtr.Add(int64(len(body)))
+			downCtr.Add(int64(len(data)))
 		}
 		tun.stats.mediaReqs.Add(1)
 		return
@@ -361,10 +509,14 @@ func (mp *mediaProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	bp := relayBufPool.Get().(*[]byte)
 	defer relayBufPool.Put(bp)
-	_, _ = io.CopyBuffer(byteCounterWriter{dst: writerOnly{w}, ctr: &tun.stats.rxBytes, local: downCtr}, readerOnly{resp.Body}, *bp)
+	_, _ = io.CopyBuffer(byteCounterWriter{dst: writerOnly{w}, ctr: &tun.stats.rxBytes, local: downCtr}, readerOnly{body}, *bp)
 }
 
 type writerOnly struct{ io.Writer }
+
+// mediaEntryKey carries the asset's entry in the upstream request context,
+// for choosing cookies on redirects.
+type mediaEntryKey struct{}
 
 func copyResponseHeaders(dst, src http.Header) {
 	for k, vs := range src {

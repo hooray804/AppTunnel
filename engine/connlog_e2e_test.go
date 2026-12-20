@@ -86,7 +86,7 @@ func TestE2EConnectionLogOverRealWireGuard(t *testing.T) {
 	defer ms.Close()
 	port = ms.port
 	u, _ := parseURLForTest("http://web.test/seg1.ts")
-	id, _ := table.register(u, "")
+	id, _ := table.register(u, nil)
 	resp, err := (&http.Client{Timeout: 15 * time.Second}).Get(mediaLocalURL(port, id, u))
 	if err != nil {
 		t.Fatal(err)

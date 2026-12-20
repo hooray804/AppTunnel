@@ -241,7 +241,9 @@ func ATN_LookupRedirect(v6 C.int, localPort C.int, outAddr unsafe.Pointer, outLe
 
 // ATN_RegisterMedia maps a remote AVURLAsset URL to the loopback media proxy
 // and returns the URL to load instead (free with ATN_FreeString), or NULL.
-// cookie is an optional Cookie header for the origin.
+// cookie is an optional JSON array of the asset's cookies
+// ({"name","value","domain","path","secure","expires"}), sent only where
+// cookie rules allow.
 //
 //export ATN_RegisterMedia
 func ATN_RegisterMedia(rawURL, cookie *C.char, port C.int) *C.char {
