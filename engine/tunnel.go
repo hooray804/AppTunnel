@@ -71,8 +71,11 @@ type Tunnel struct {
 	dialTimeout time.Duration
 	// dial opens an upstream TCP connection inside the tunnel. It is the
 	// netstack dialer in production and is swappable in tests.
-	dial  func(ctx context.Context, network, addr string) (net.Conn, error)
-	stats tunnelStats
+	dial func(ctx context.Context, network, addr string) (net.Conn, error)
+	// resolver answers hostname lookups through the tunnel (nil in tests
+	// that inject dial).
+	resolver *dnsResolver
+	stats    tunnelStats
 
 	// healthHook runs on every watchdog tick (aux listener checks).
 	healthHook func()
@@ -133,6 +136,15 @@ func NewTunnel(cfg *TunnelConfig, user, pass string, prebound net.Listener, fall
 		port = ta.Port
 	}
 
+	resolver := newNetstackResolver(netStack, cfg)
+	dialAddr := func(ctx context.Context, ap netip.AddrPort) (net.Conn, error) {
+		c, err := netStack.DialContextTCPAddrPort(ctx, ap)
+		if err != nil {
+			return nil, err // never a typed-nil *gonet.TCPConn in an interface
+		}
+		return c, nil
+	}
+
 	t := &Tunnel{
 		cfg:          cfg,
 		dev:          dev,
@@ -145,7 +157,8 @@ func NewTunnel(cfg *TunnelConfig, user, pass string, prebound net.Listener, fall
 		lastEndpoint: ep,
 		conns:        make(map[net.Conn]struct{}),
 		dialTimeout:  15 * time.Second,
-		dial:         netStack.DialContext,
+		dial:         resolvingDialer(resolver, dialAddr),
+		resolver:     resolver,
 		healthHook:   auxHealthCheck,
 	}
 	go t.acceptLoop(ln)
@@ -368,19 +381,59 @@ func (t *Tunnel) readWGCounters() (wgCounters, bool) {
 	return c, true
 }
 
-// wgLooksStuck reports a data path that sends but never receives while the
-// session is unusable: no handshake for longer than WireGuard tolerates (or
-// none at all after the grace period). This is what a UDP socket reclaimed
-// during suspension looks like: wireguard-go's receive loop has exited and
-// only BindUpdate brings it back. An idle tunnel (no new tx) is left alone.
-func wgLooksStuck(prev, cur wgCounters, now, started time.Time) bool {
-	if cur.tx <= prev.tx || cur.rx != prev.rx {
+// wgLooksStuck reports a data path that is wanted but never receives while
+// the session is unusable: no handshake for longer than WireGuard tolerates
+// (or none at all after the grace period). This is what a UDP socket
+// reclaimed during suspension looks like: wireguard-go's receive loop has
+// exited and only BindUpdate brings it back. "Wanted" is WireGuard sending
+// (tx grows) or the app opening connections (dials > 0): wireguard-go counts
+// only successful sends, so a dead socket whose sends fail never moves tx,
+// and only connection attempts reveal that the tunnel is needed. An idle
+// tunnel is left alone.
+func wgLooksStuck(prev, cur wgCounters, dials int64, now, started time.Time) bool {
+	if cur.rx != prev.rx || (cur.tx <= prev.tx && dials <= 0) {
 		return false
 	}
 	if cur.handshake.IsZero() {
 		return now.Sub(started) > 20*time.Second
 	}
 	return now.Sub(cur.handshake) > staleHandshakeAfter
+}
+
+// stallDetector notices, faster than the stale-handshake rule, a tunnel the
+// app is actively trying to use that receives nothing: a connection attempt
+// through a working tunnel gets an answer (SYN-ACK or RST) within a round
+// trip, so dials that see no WireGuard rx at all for stallAfterDial, with no
+// handshake in that time either, mean the data path is dead.
+type stallDetector struct {
+	lastRx      int64
+	rxChangedAt time.Time
+	lastDials   int64
+	firstDialAt time.Time // first dial since rx last changed; zero if none
+}
+
+const stallAfterDial = 10 * time.Second
+
+func (d *stallDetector) observe(cur wgCounters, dials int64, now time.Time) bool {
+	if cur.rx != d.lastRx || d.rxChangedAt.IsZero() {
+		d.lastRx, d.rxChangedAt, d.firstDialAt = cur.rx, now, time.Time{}
+	}
+	if dials > d.lastDials && d.firstDialAt.IsZero() {
+		d.firstDialAt = now
+	}
+	d.lastDials = dials
+	if d.firstDialAt.IsZero() || now.Sub(d.firstDialAt) < stallAfterDial {
+		return false
+	}
+	if !cur.handshake.IsZero() && now.Sub(cur.handshake) < stallAfterDial {
+		return false // the peer answered a handshake just now
+	}
+	return true
+}
+
+// reset starts a new observation window (after a heal).
+func (d *stallDetector) reset(now time.Time) {
+	d.rxChangedAt, d.firstDialAt = now, time.Time{}
 }
 
 // watchdog keeps the tunnel usable without user action: it re-binds dead
@@ -390,6 +443,8 @@ func (t *Tunnel) watchdog(interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	prev, _ := t.readWGCounters()
+	prevDials := t.stats.totalConns.Load()
+	stall := stallDetector{lastRx: prev.rx, rxChangedAt: time.Now(), lastDials: prevDials}
 	var lastHeal time.Time
 	for range ticker.C {
 		if t.closed.Load() {
@@ -404,15 +459,19 @@ func (t *Tunnel) watchdog(interval time.Duration) {
 			continue
 		}
 		now := time.Now()
-		if wgLooksStuck(prev, cur, now, t.started) && now.Sub(lastHeal) > minHealInterval {
+		dials := t.stats.totalConns.Load()
+		stalled := stall.observe(cur, dials, now)
+		stuck := wgLooksStuck(prev, cur, dials-prevDials, now, t.started)
+		if (stalled || stuck) && now.Sub(lastHeal) > minHealInterval {
 			lastHeal = now
+			stall.reset(now)
 			t.refreshDynamicEndpoint()
 			if t.dev.BindUpdate() == nil {
 				t.stats.rebinds.Add(1)
 				t.stats.healed.Add(1)
 			}
 		}
-		prev = cur
+		prev, prevDials = cur, dials
 	}
 }
 
@@ -584,6 +643,10 @@ func (t *Tunnel) ResolveInTunnel(host string, timeout time.Duration) (int, time.
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	start := time.Now()
+	if t.resolver != nil {
+		addrs, err := t.resolver.lookup(ctx, host)
+		return len(addrs), time.Since(start), err
+	}
 	addrs, err := t.netStack.LookupContextHost(ctx, host)
 	return len(addrs), time.Since(start), err
 }
@@ -608,6 +671,9 @@ func (t *Tunnel) Status() map[string]any {
 		"webkit":    t.stats.webConns.Load(),
 		"healed":    t.stats.healed.Load(),
 		"media":     t.stats.mediaReqs.Load(),
+	}
+	if t.resolver != nil {
+		t.resolver.statusFields(out)
 	}
 
 	if ipc, err := t.dev.IpcGet(); err == nil {

@@ -7,6 +7,7 @@ import "C"
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"strings"
@@ -160,7 +161,10 @@ func ATN_ResolveDNS(host *C.char) *C.char {
 	res := map[string]any{"ok": err == nil && count > 0, "count": count, "ms": dur.Milliseconds()}
 	if err != nil {
 		res["error"] = "lookup failed"
-		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		var de *net.DNSError
+		if errors.As(err, &de) && de.IsNotFound {
+			res["error"] = "not found"
+		} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
 			res["error"] = "timeout"
 		}
 	}
