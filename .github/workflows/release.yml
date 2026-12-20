@@ -26,12 +26,51 @@ permissions:
   contents: write
 
 jobs:
+  version:
+    name: Check tag against control
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Resolve and check tag
+        id: tag
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/^Version:/ {print $2}' control)"
+          [ -n "$VERSION" ] || { echo "::error::No Version: in control"; exit 1; }
+          if [ "$EVENT" = "push" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v${VERSION}"
+          fi
+          # The binaries carry the version from control; a tag that says
+          # otherwise would publish e.g. "v1.0.1" assets that report 1.0.0.
+          # Allowed: v<Version> and v<Version>-<suffix> (e.g. v1.0.1-beta1).
+          case "$TAG" in
+            "v${VERSION}"|"v${VERSION}-"*) ;;
+            *)
+              echo "::error::Tag '$TAG' does not match Version '$VERSION' in control. Set 'Version: ${TAG#v}' in control or use tag v${VERSION}."
+              exit 1
+              ;;
+          esac
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
     uses: ./.github/workflows/build.yml
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -46,17 +85,9 @@ jobs:
       - name: Prepare release assets
         id: prep
         env:
-          INPUT_TAG: ${{ inputs.tag_name }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           set -euo pipefail
-          VERSION="$(awk '/^Version:/ {print $2}' control)"
-          if [ "${{ github.event_name }}" = "push" ]; then
-            TAG="${{ github.ref_name }}"
-          elif [ -n "$INPUT_TAG" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="v${VERSION}"
-          fi
           cp LICENSE release-assets/LICENSE
           (
             cd release-assets
