@@ -42,6 +42,14 @@ jobs:
       - name: Run unit tests with race detector
         run: go test -race -v ./...
 
+      - name: Third-party notices are up to date
+        run: |
+          go run ./tools/notices
+          git diff --exit-code -- ../THIRD_PARTY_NOTICES.txt ../src/ATNThirdPartyNotices.inc || {
+            echo "Dependencies changed: run 'go run ./tools/notices' in engine/ and commit the result."
+            exit 1
+          }
+
       - name: Socket policy host tests (real loopback sockets, ASan/UBSan)
         working-directory: .
         run: |
@@ -107,6 +115,7 @@ jobs:
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
           mkdir -p dist
           cp .theos/obj/AppTunnel.dylib dist/AppTunnel.dylib
+          cp THIRD_PARTY_NOTICES.txt dist/THIRD_PARTY_NOTICES.txt
           DEB_SRC=$(ls packages/*.deb | head -n 1)
           VERSION=$(awk '/^Version:/ {print $2}' control)
           DEB_OUT="dist/com.hooray804.apptunnel_${VERSION}_iphoneos-arm64.deb"
@@ -156,17 +165,36 @@ jobs:
             exit 1
           fi
 
+          VERSION=$(awk '/^Version:/ {print $2}' control)
+          if ! strings dist/AppTunnel.dylib | grep -qx "$VERSION"; then
+            echo "ERROR: dylib does not carry version $VERSION from control!"
+            exit 1
+          fi
+          if ! strings dist/AppTunnel.dylib | grep -q "Third-Party Software Notices"; then
+            echo "ERROR: third-party notices are not embedded in the dylib!"
+            exit 1
+          fi
+
           DEB_FILE="${{ steps.build.outputs.deb_path }}"
           dpkg-deb -I "$DEB_FILE"
           DEB_CONTENTS=$(dpkg-deb -c "$DEB_FILE")
           echo "$DEB_CONTENTS"
           echo "$DEB_CONTENTS" | grep -q "var/jb/Library/MobileSubstrate/DynamicLibraries/AppTunnel.dylib"
           echo "$DEB_CONTENTS" | grep -q "var/jb/Library/MobileSubstrate/DynamicLibraries/AppTunnel.plist"
+          echo "$DEB_CONTENTS" | grep -q "var/jb/usr/share/doc/com.hooray804.apptunnel/THIRD_PARTY_NOTICES.txt"
+          echo "$DEB_CONTENTS" | grep -q "var/jb/usr/share/doc/com.hooray804.apptunnel/LICENSE"
 
       - name: Upload AppTunnel.dylib
         uses: actions/upload-artifact@v7
         with:
           path: dist/AppTunnel.dylib
+          archive: false
+          if-no-files-found: error
+
+      - name: Upload THIRD_PARTY_NOTICES.txt
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/THIRD_PARTY_NOTICES.txt
           archive: false
           if-no-files-found: error
 
