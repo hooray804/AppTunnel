@@ -15,6 +15,8 @@
 #import <stdlib.h>
 #import <sys/socket.h>
 #import <sys/utsname.h>
+#import <errno.h>
+#import <fcntl.h>
 #import <unistd.h>
 
 NSString *const ATNModeWireGuard = @"wireguard";
@@ -143,8 +145,34 @@ static BOOL BoolPref(NSString *key, BOOL defaultVal) {
     return v != nil ? [v boolValue] : defaultVal;
 }
 
+// Whether AppTunnel is on in this app, and in strict mode, is also kept in a
+// small file without data protection, readable before the first unlock after
+// a restart when the preferences above are not (see
+// HandleLaunchBeforeFirstUnlock). It holds no address, key or name.
+static NSString *LaunchMarkerPath(void) {
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/AppTunnel.launch"];
+}
+
+static NSData *LaunchMarkerData(BOOL strict) {
+    return [(strict ? @"strict" : @"on") dataUsingEncoding:NSUTF8StringEncoding];
+}
+
+static void UpdateLaunchMarker(BOOL enabled, BOOL strict) {
+    NSString *path = LaunchMarkerPath();
+    if (!enabled) {
+        unlink(path.fileSystemRepresentation);
+        return;
+    }
+    NSData *want = LaunchMarkerData(strict);
+    if ([[NSData dataWithContentsOfFile:path] isEqualToData:want]) return;
+    [want writeToFile:path options:NSDataWritingAtomic | NSDataWritingFileProtectionNone error:NULL];
+}
+
 BOOL ATNSettingEnabled(void) { return BoolPref(@"enabled", NO); }
-void ATNSetSettingEnabled(BOOL enabled) { SavePref(@"enabled", @(enabled)); }
+void ATNSetSettingEnabled(BOOL enabled) {
+    SavePref(@"enabled", @(enabled));
+    UpdateLaunchMarker(enabled, ATNSettingStrictFailClosed());
+}
 
 BOOL ATNSettingWebViewProxy(void) { return BoolPref(@"webViewProxy", YES); }
 void ATNSetSettingWebViewProxy(BOOL enabled) { SavePref(@"webViewProxy", @(enabled)); }
@@ -153,7 +181,10 @@ BOOL ATNSettingBypassLAN(void) { return BoolPref(@"bypassLAN", YES); }
 void ATNSetSettingBypassLAN(BOOL enabled) { SavePref(@"bypassLAN", @(enabled)); }
 
 BOOL ATNSettingStrictFailClosed(void) { return BoolPref(@"strictFailClosed", YES); }
-void ATNSetSettingStrictFailClosed(BOOL enabled) { SavePref(@"strictFailClosed", @(enabled)); }
+void ATNSetSettingStrictFailClosed(BOOL enabled) {
+    SavePref(@"strictFailClosed", @(enabled));
+    UpdateLaunchMarker(ATNSettingEnabled(), enabled);
+}
 
 BOOL ATNSettingExtendedRouting(void) { return BoolPref(@"extendedRouting", YES); }
 void ATNSetSettingExtendedRouting(BOOL enabled) { SavePref(@"extendedRouting", @(enabled)); }
@@ -1797,6 +1828,87 @@ static void ClearLaunchGuardWhenStable(void) {
     }];
 }
 
+#pragma mark - Launch Before First Unlock
+
+// Starts with every route blocked for this launch (in strict mode the
+// blackhole proxy; best-effort mode lets traffic through). The reason is
+// shown in the settings header.
+static void StartBlocked(NSString *reason) {
+    gBlockReason = reason;
+    gActiveMode = ATNModeWireGuard;
+    gBlockTraffic = YES;
+    gActive = YES;
+    SetTunnelState(ATNTunnelStateBlocked);
+    InstallNetworkHooks();
+}
+
+static void ShowToastWhenActive(NSString *message) {
+    __block id token = nil;
+    token = [NSNotificationCenter.defaultCenter addObserverForName:@"UIApplicationDidBecomeActiveNotification"
+                                                            object:nil
+                                                             queue:NSOperationQueue.mainQueue
+                                                        usingBlock:^(NSNotification *n) {
+        (void)n;
+        [NSNotificationCenter.defaultCenter removeObserver:token];
+        token = nil;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            ATNShowToast(message);
+        });
+    }];
+}
+
+// True when protected data is unavailable: the preferences file exists but
+// cannot be opened or, without that file (LiveContainer keeps it
+// elsewhere), the Keychain has an AppTunnel item it will not hand out.
+static BOOL ProtectedDataLockedAtLaunch(void) {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier;
+    if (bundleID.length) {
+        NSString *plist = [NSHomeDirectory() stringByAppendingFormat:@"/Library/Preferences/%@.plist", bundleID];
+        int fd = open(plist.fileSystemRepresentation, O_RDONLY);
+        if (fd >= 0) {
+            close(fd);
+            return NO;
+        }
+        if (errno == EPERM || errno == EACCES) return YES;
+    }
+    for (NSString *service in @[kVaultService, kProfileService]) {
+        NSDictionary *q = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: service,
+            (__bridge id)kSecReturnData: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+        };
+        CFTypeRef ref = NULL;
+        OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &ref);
+        if (ref) CFRelease(ref);
+        if (st == errSecInteractionNotAllowed) return YES;
+    }
+    return NO;
+}
+
+// Before the first unlock after a restart, iOS can launch an app in the
+// background (VoIP push, Live Activity, prewarming), and the user may later
+// open that same process. Its preferences read as defaults then, "off"
+// included, so AppTunnel stayed off for the life of the process and strict
+// mode's traffic went out directly. The launch marker says whether this app
+// had AppTunnel on: in strict mode such a launch is blocked, otherwise the
+// user is told it runs without the tunnel. Either way a restart fixes it.
+static void HandleLaunchBeforeFirstUnlock(void) {
+    NSData *marker = [NSData dataWithContentsOfFile:LaunchMarkerPath()];
+    if (!marker) return;
+    if (!ProtectedDataLockedAtLaunch()) {
+        UpdateLaunchMarker(NO, NO); // the preferences really say off
+        return;
+    }
+    if (![marker isEqualToData:LaunchMarkerData(YES)] || !ATNIsSupportedOS()) {
+        ShowToastWhenActive(@"재시동 후 첫 잠금 해제 전에 실행돼 이번엔 AppTunnel 없이 동작 중 · 앱을 재시작하세요");
+        return;
+    }
+    gStrictFailClosed = YES;
+    ShowToastWhenActive(@"재시동 후 첫 잠금 해제 전에 실행돼 AppTunnel이 연결을 차단 중 · 앱을 재시작하세요");
+    StartBlocked(@"기기를 다시 켠 뒤 첫 잠금 해제 전에 실행되어 설정을 읽지 못했습니다.");
+}
+
 #pragma mark - Constructor Entrypoint
 
 __attribute__((constructor))
@@ -1808,13 +1920,17 @@ static void ATNEntryPoint(void) {
         gSerialQueue = dispatch_queue_create("com.apptunnel.serial", DISPATCH_QUEUE_SERIAL);
         ATNTriggerInstall();
 
-        if (!ATNSettingEnabled()) return;
+        if (!ATNSettingEnabled()) {
+            HandleLaunchBeforeFirstUnlock();
+            return;
+        }
         if (!ATNIsSupportedOS()) {
             atomic_store(&gState, ATNTunnelStateUnsupportedOS);
             return;
         }
 
         gStrictFailClosed = ATNSettingStrictFailClosed();
+        UpdateLaunchMarker(YES, gStrictFailClosed);
         gBypassLAN = ATNSettingBypassLAN();
         NSInteger crashedLaunches = ReadAndBumpLaunchGuard();
         gSafeMode = crashedLaunches >= kATNCrashedLaunchesBeforeSafeMode && ATNSettingSafeModeFallback();
@@ -1836,13 +1952,8 @@ static void ATNEntryPoint(void) {
         if (pid) {
             OSStatus pst = errSecSuccess;
             if (!ReadProfile(pid, &pst, NULL) && pst != errSecInteractionNotAllowed) {
-                gBlockReason = pst == errSecItemNotFound ? @"선택한 프로필이 삭제되었습니다. 다른 프로필을 고르세요."
-                                                         : @"선택한 프로필을 읽을 수 없습니다.";
-                gActiveMode = ATNModeWireGuard;
-                gBlockTraffic = YES;
-                gActive = YES;
-                SetTunnelState(ATNTunnelStateBlocked);
-                InstallNetworkHooks();
+                StartBlocked(pst == errSecItemNotFound ? @"선택한 프로필이 삭제되었습니다. 다른 프로필을 고르세요."
+                                                       : @"선택한 프로필을 읽을 수 없습니다.");
                 return;
             }
         }
