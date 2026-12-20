@@ -165,6 +165,8 @@ void ATNSetSettingMediaRouting(BOOL enabled) { SavePref(@"mediaRouting", @(enabl
 
 BOOL ATNSettingDebugLog(void) { return BoolPref(@"debugLog", NO); }
 BOOL ATNSettingUpdateCheck(void) { return BoolPref(@"updateCheck", NO); }
+BOOL ATNSettingSafeModeFallback(void) { return BoolPref(@"safeModeFallback", YES); }
+void ATNSetSettingSafeModeFallback(BOOL enabled) { SavePref(@"safeModeFallback", @(enabled)); }
 void ATNSetSettingUpdateCheck(BOOL enabled) { SavePref(@"updateCheck", @(enabled)); }
 void ATNSetSettingDebugLog(BOOL enabled) { SavePref(@"debugLog", @(enabled)); }
 
@@ -1785,7 +1787,11 @@ static void ClearLaunchGuardWhenStable(void) {
             NSString *path = LaunchGuardPath();
             if (path) [NSFileManager.defaultManager removeItemAtPath:path error:NULL];
             if (gSafeMode) {
-                ATNShowToast(@"이전 실행이 연속으로 비정상 종료되어 이번 실행은 확장 라우팅 없이 시작했습니다");
+                // Strict users are told plainly: the integrations that keep
+                // strict mode's promise for sockets, media and WebRTC are off.
+                ATNShowToast(gStrictFailClosed
+                    ? @"연속 비정상 종료로 안전 모드입니다. 이번 실행은 앱 자체 소켓·미디어·WebRTC가 실제 IP로 연결될 수 있습니다. 다시 실행하면 정상 모드로 돌아갑니다"
+                    : @"이전 실행이 연속으로 비정상 종료되어 이번 실행은 확장 라우팅 없이 시작했습니다");
             }
         });
     }];
@@ -1810,7 +1816,8 @@ static void ATNEntryPoint(void) {
 
         gStrictFailClosed = ATNSettingStrictFailClosed();
         gBypassLAN = ATNSettingBypassLAN();
-        gSafeMode = ReadAndBumpLaunchGuard() >= kATNCrashedLaunchesBeforeSafeMode;
+        NSInteger crashedLaunches = ReadAndBumpLaunchGuard();
+        gSafeMode = crashedLaunches >= kATNCrashedLaunchesBeforeSafeMode && ATNSettingSafeModeFallback();
         ClearLaunchGuardWhenStable();
 
         gWebViewProxy = ATNSettingWebViewProxy();

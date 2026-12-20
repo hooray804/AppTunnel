@@ -107,6 +107,11 @@ NSString *_Nullable ATNBlockReason(void);
 // Optional update check against the control file on the main branch.
 FOUNDATION_EXPORT NSString *const ATNReleasesURL;
 BOOL ATNSettingUpdateCheck(void);
+// After repeated launch crashes, start once without the optional
+// integrations (default on). Off keeps every protection at the cost of a
+// possible crash loop.
+BOOL ATNSettingSafeModeFallback(void);
+void ATNSetSettingSafeModeFallback(BOOL enabled);
 void ATNSetSettingUpdateCheck(BOOL enabled);
 NSString *_Nullable ATNUpdateLatestVersion(void); // last version seen, if any
 NSDate *_Nullable ATNUpdateLastChecked(void);

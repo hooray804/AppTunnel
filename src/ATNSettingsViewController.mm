@@ -150,6 +150,7 @@ static NSString *ATNFormatBytes(long long b) {
 @property(nonatomic, strong) UISwitch *webViewSwitch;
 @property(nonatomic, strong) UISwitch *lanBypassSwitch;
 @property(nonatomic, strong) UISwitch *strictSwitch;
+@property(nonatomic, strong) UISwitch *safeModeSwitch;
 @property(nonatomic, strong) UISwitch *floatingSwitch;
 @property(nonatomic, strong) UISwitch *extendedSwitch;
 @property(nonatomic, strong) UISwitch *webRTCSwitch;
@@ -203,6 +204,7 @@ static NSString *ATNFormatBytes(long long b) {
     self.webViewSwitch = [self makeSwitch:ATNSettingWebViewProxy() action:@selector(compatSwitchChanged:)];
     self.lanBypassSwitch = [self makeSwitch:ATNSettingBypassLAN() action:@selector(compatSwitchChanged:)];
     self.strictSwitch = [self makeSwitch:ATNSettingStrictFailClosed() action:@selector(compatSwitchChanged:)];
+    self.safeModeSwitch = [self makeSwitch:ATNSettingSafeModeFallback() action:@selector(compatSwitchChanged:)];
     self.floatingSwitch = [self makeSwitch:ATNSettingFloatingButton() action:@selector(floatingChanged:)];
     self.extendedSwitch = [self makeSwitch:ATNSettingExtendedRouting() action:@selector(compatSwitchChanged:)];
     self.webRTCSwitch = [self makeSwitch:ATNSettingWebRTCBlock() action:@selector(compatSwitchChanged:)];
@@ -319,6 +321,7 @@ static NSString *ATNFormatBytes(long long b) {
     self.webViewSwitch.on = ATNSettingWebViewProxy();
     self.lanBypassSwitch.on = ATNSettingBypassLAN();
     self.strictSwitch.on = ATNSettingStrictFailClosed();
+    self.safeModeSwitch.on = ATNSettingSafeModeFallback();
     self.floatingSwitch.on = ATNSettingFloatingButton();
     self.extendedSwitch.on = ATNSettingExtendedRouting();
     self.webRTCSwitch.on = ATNSettingWebRTCBlock();
@@ -539,6 +542,7 @@ static NSString *ATNFormatBytes(long long b) {
     else if (sw == self.webRTCSwitch) ATNSetSettingWebRTCBlock(sw.on);
     else if (sw == self.mediaSwitch) ATNSetSettingMediaRouting(sw.on);
     else if (sw == self.strictSwitch) ATNSetSettingStrictFailClosed(sw.on);
+    else if (sw == self.safeModeSwitch) ATNSetSettingSafeModeFallback(sw.on);
     ATNShowToast(@"앱 재시작 후 적용됩니다");
     [self rebuildHeaderCard];
 }
@@ -1005,7 +1009,7 @@ static NSString *ATNFormatBytes(long long b) {
         case ATNSectionProfileOrServer:
             if ([self isWGSelected]) return self.wgSummary ? 4 : 2;
             return 5;
-        case ATNSectionCompatibility: return 5;
+        case ATNSectionCompatibility: return 6;
         case ATNSectionLeakProtection: return 2;
         case ATNSectionDiagnostics: return (NSInteger)[self diagnosticsRows].count;
         case ATNSectionAbout: return 5;
@@ -1032,6 +1036,7 @@ static NSString *ATNFormatBytes(long long b) {
     if (section == ATNSectionCompatibility) {
         return @"• 확장 라우팅: 유튜브·유튜브 뮤직처럼 자체 네트워크 엔진(Chromium/Cronet)을 쓰는 앱에 필요합니다. QUIC(UDP)은 막아 TCP로 바꿉니다.\n"
                @"• 엄격 차단: 터널이 준비되지 않았거나 실패하면 연결을 막아 실제 IP가 새지 않게 합니다. 끄면 이때 직접 연결됩니다.\n"
+               @"• 충돌 시 안전 모드: 앱이 시작 직후 연속 두 번 종료되면 다음 한 번은 확장 라우팅·미디어 터널링·WebRTC 차단 없이 시작합니다. 그동안 이 기능들이 막던 연결은 실제 IP로 나갈 수 있습니다. 끄면 보호는 유지되지만 문제가 계속되면 앱이 계속 종료될 수 있습니다.\n"
                @"• 패스키, Apple Pay, 푸시 알림 같은 시스템 기능은 자동으로 터널에서 제외됩니다.";
     }
     if (section == ATNSectionLeakProtection) {
@@ -1184,6 +1189,10 @@ static NSString *ATNFormatBytes(long long b) {
                 cell.detailTextLabel.text = @"터널이 안 될 때 직접 연결하지 않고 차단";
                 cell.accessoryView = self.strictSwitch;
             } else if (indexPath.row == 3) {
+                cell.textLabel.text = @"충돌 시 안전 모드";
+                cell.detailTextLabel.text = @"연속 비정상 종료 후 한 번은 추가 기능 없이 시작";
+                cell.accessoryView = self.safeModeSwitch;
+            } else if (indexPath.row == 4) {
                 cell.textLabel.text = @"확장 라우팅";
                 cell.detailTextLabel.text = @"앱 자체 네트워크 엔진의 연결도 터널로 (WireGuard 모드)";
                 cell.accessoryView = self.extendedSwitch;
