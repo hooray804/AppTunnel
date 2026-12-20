@@ -23,6 +23,11 @@ char *ATN_RegisterMedia(char *url, char *cookie, int port);
 // Re-binds loopback listeners reclaimed during suspension (call on foreground).
 void ATN_EnsureListeners(void);
 
+// Debug connection log (in memory). Free ATN_GetConnLog's result with ATN_FreeString.
+void ATN_SetConnLog(int enabled);
+char *ATN_GetConnLog(unsigned long long after);
+void ATN_ClearConnLog(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -39,7 +39,7 @@ GitHub의 Releases(배포된 경우) 또는 Actions의 `Build AppTunnel` 실행 
 - **LiveContainer** (`.dylib` 전용):
   - **특정 앱에만 적용 (권장)**: `트윅(Tweaks)` 탭 → 오른쪽 위 `+` → `새 폴더(New folder)`로 폴더 생성(예: `AppTunnel`) → 폴더 안에서 `+` → `트윅 가져오기(Import Tweak)`로 `AppTunnel.dylib` 추가 → `앱(Apps)` 탭에서 대상 앱 길게 누르기 → `설정(Settings)` → `데이터(Data)`의 `트윅 폴더(Tweak Folder)`에서 생성한 폴더 선택 후 실행 (공유 앱으로 전환하기 전에 먼저 지정해야 함)
   - 모든 앱에 전역 적용: `트윅(Tweaks)` 탭 최상위(글로벌 폴더)에서 `+` → `트윅 가져오기(Import Tweak)`로 `AppTunnel.dylib` 추가 (AppTunnel은 앱별 기본값이 꺼짐이므로 원하는 앱에서만 켜서 사용 가능)
-- GitHub Actions (`Inject IPA`): 저장소 포크 후 Actions 탭에서 `Inject IPA`를 실행해 복호화된 IPA 링크(`ipa_url`) 또는 저장소 내 파일 경로(`ipa_path`)로 바로 패치된 IPA 생성
+- GitHub Actions (`Inject IPA`): 저장소 포크 후 Actions 탭에서 `Inject IPA`를 실행하고 복호화된 IPA의 직접 다운로드 링크(`ipa_url`)를 넣으면 패치된 IPA가 만들어집니다. 공개 저장소의 실행 결과물은 GitHub에 로그인한 다른 사람도 내려받을 수 있으니 비공개 저장소에서 실행하세요. IPA 파일을 저장소에 커밋하지 마세요.
 
 설치 이름이 `@rpath/AppTunnel.dylib`이므로 도구가 `Frameworks` 폴더에 넣고 로드 명령을 추가하면 됩니다.
 
@@ -82,7 +82,38 @@ PersistentKeepalive = 25
 | `PreUp`, `PostUp`, `PreDown`, `PostDown` | 거부 | 셸 명령은 실행하지 않습니다 |
 | `[Peer]` 여러 개 | 거부 | 피어는 하나만 지원합니다 |
 
-프로필 원문과 프록시 비밀번호는 iOS 키체인(`AfterFirstUnlockThisDeviceOnly`)에 앱별로 저장되며, 백업이나 다른 기기로 옮겨지지 않습니다.
+`.conf` 원문과 프록시 비밀번호는 iOS 키체인(`AfterFirstUnlockThisDeviceOnly`)에 저장되며, 백업이나 다른 기기로 옮겨지지 않습니다.
+
+## 프로필
+
+설정의 **프로필** 섹션에서 WireGuard 또는 프록시 설정을 이름 붙여 저장해 두고, 앱마다 어떤 것을 쓸지 고를 수 있습니다.
+
+- **이 앱의 연결 설정**: 프로필 없이 이 앱에 저장된 설정을 씁니다. 1.0.0과 같은 방식이며 기존 설정은 그대로 이어집니다(옮기거나 바꾸는 과정이 없습니다).
+- **프로필을 고르면** 아래 WireGuard/프록시 설정 화면이 그 프로필을 보여 주고, 거기서 바꾼 내용은 프로필에 저장됩니다. 같은 프로필을 고른 다른 앱에도 함께 적용됩니다.
+- **새 프로필 만들기**: 빈 프로필, 또는 지금 쓰는 설정을 복제해서 만듭니다. 만들기만 해서는 이 앱의 연결이 바뀌지 않고, 눌러서 골라야 적용됩니다.
+- 이름 변경·삭제는 프로필을 왼쪽으로 밀어서 합니다. 다른 앱이 쓰던 프로필을 지우면 그 앱은 다음 실행부터 연결을 차단하고(다른 설정으로 몰래 바꾸지 않음) 설정 화면에서 다른 항목을 고르라고 알려 줍니다.
+- 어떤 항목을 쓸지(선택)는 항상 앱마다 따로 저장되고, 앱을 다시 실행하면 적용됩니다.
+
+**키체인 공유에 대해**: iOS 키체인은 앱의 서명에 따라 공유 범위가 정해집니다. 사이드로드 도구가 같은 인증서로 서명하면서 키체인 그룹을 넓게 잡거나(`TEAMID.*`), LiveContainer 안에서 실행하면 여러 앱이 같은 키체인을 봅니다. 이 경우
+
+- 프로필 목록은 그 앱들이 함께 씁니다(어느 앱에서 만들어도 다른 앱에서 고를 수 있음).
+- **이 앱의 연결 설정**의 `.conf`와 프록시 비밀번호도 그 앱들이 함께 씁니다. 서버 주소·포트·사용자 이름·모드는 앱마다 따로입니다. 앱마다 다른 서버를 쓰려면 프로필을 고르세요.
+
+현재 앱이 어느 쪽인지는 프로필 섹션 아래 설명과 진단 리포트의 `keychain app-only / shared`에 나옵니다.
+
+## 연결 기록 (디버그)
+
+`연결 확인 및 진단` → `연결 기록 (디버그)`를 켜고 앱을 다시 실행하면, 그 실행 동안 앱이 접속한 주소를 `연결 기록 보기`에서 볼 수 있습니다(최신순, 복사 가능).
+
+| 표시 | 내용 |
+| --- | --- |
+| `URL` | 앱이 `NSURLSession`으로 보낸 요청의 메서드와 **전체 주소**(경로·쿼리 포함). 외부 프록시 모드에서도 기록됩니다 |
+| `앱` / `웹뷰` / `소켓` | 터널로 나간 TCP 연결: 목적지 호스트·포트, TLS 서버 이름(SNI), 연결 시간, 지속 시간, 주고받은 바이트, 실패 원인. 일반 HTTP는 첫 요청의 주소도 보입니다 |
+| `미디어` | 미디어 터널링을 거친 영상·음악 요청의 전체 주소와 HTTP 상태 |
+
+- HTTPS는 종단 간 암호화라서 터널을 지나는 연결에서는 **도메인까지만** 보입니다. 경로까지 보이는 것은 `URL` 줄(앱 안에서 기록)과 일반 HTTP, 미디어뿐입니다. 웹뷰 안의 페이지 주소는 WebKit이 별도 프로세스에서 처리해서 도메인만 나옵니다.
+- ECH(Encrypted Client Hello)를 쓰는 사이트는 SNI 자리에 실제 도메인 대신 공개용 이름이 보일 수 있습니다.
+- 기록은 메모리에만, 최근 약 2,000개씩 남고 앱을 끄면 사라집니다. 주소에 로그인 토큰이 들어 있을 수 있으니 공유할 때 주의하세요.
 
 ## 설정 항목
 
@@ -96,6 +127,7 @@ PersistentKeepalive = 25
 | 플로팅 빠른 설정 버튼 | 꺼짐 | 화면 가장자리에 상태 버튼을 띄웁니다 |
 | WebRTC 차단 | 켜짐 | 웹뷰의 WebRTC와 STUN 포트를 막습니다. 웹 화상통화가 필요하면 끄세요 |
 | 미디어(AVPlayer) 터널링 | 켜짐 | WireGuard 모드에서 시스템 플레이어가 받는 영상·음악(HLS 포함)도 터널로 보냅니다. 켜 두면 AirPlay로 넘긴 영상이 재생되지 않을 수 있습니다 |
+| 연결 기록 (디버그) | 꺼짐 | 앱이 접속하는 주소를 이번 실행 동안 메모리에 기록합니다. 아래 [연결 기록](#연결-기록-디버그) 참고 |
 
 플로팅 버튼을 뺀 모든 항목은 앱을 다시 실행해야 적용됩니다.
 
@@ -132,6 +164,8 @@ PersistentKeepalive = 25
 | `DNS: ... not found / failed` | `not found`는 DNS 서버가 "없는 도메인"이라고 답한 경우(광고 차단 DNS가 막은 도메인 포함), `failed`는 시간 초과 등 실제 조회 실패입니다 |
 | `Watchdog: healed / relistens / rebinds` | 자동 복구 횟수 |
 | `SafeMode: yes` | 안전 모드로 시작함 |
+| `Profile: ... keychain ...` | 프로필 사용 여부, 저장된 프로필 수, 키체인 공유 여부, 연결 기록 사용 여부 |
+| `Blocked: ...` | 사용자가 고칠 수 있는 차단 이유(예: 선택한 프로필이 삭제됨) |
 
 **자주 묻는 문제**
 
@@ -145,6 +179,7 @@ PersistentKeepalive = 25
 
 - AppTunnel은 분석·추적 코드를 포함하지 않으며 개발자에게 어떤 데이터도 보내지 않습니다.
 - 사용자가 진단 버튼을 누를 때만 터널을 통해 `www.cloudflare.com/cdn-cgi/trace`(출구 IP·국가)와 `www.google.com/generate_204`(HTTPS 연결 확인)에 접속합니다.
+- 연결 기록은 직접 켰을 때만 동작하며, 메모리에만 남고 어디로도 보내지 않습니다.
 - 앱과 엔진 사이의 로컬 프록시는 `127.0.0.1`에만 열리며, 실행할 때마다 새로 만든 임의의 인증 정보로 보호됩니다.
 
 ## 직접 빌드하기
@@ -160,7 +195,7 @@ bash engine/build-engine.sh
 make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
 ```
 
-버전은 `control` 파일의 `Version:` 한 곳에서 관리되며 설정 화면과 진단 리포트에 커밋 해시와 함께 표시됩니다.
+버전은 `control` 파일의 `Version:` 한 곳에서 관리되며 설정 화면과 진단 리포트에 커밋 해시와 함께 표시됩니다. 릴리스는 `v<Version>` 태그(예: `v1.0.1`, 프리릴리스는 `v1.0.1-beta1`)로 만들며, 태그와 `control`의 버전이 다르면 `Release AppTunnel` 워크플로가 빌드 전에 멈춥니다.
 
 테스트:
 
@@ -182,6 +217,7 @@ AppTunnel/
 │   ├── config.go                 # .conf 파서·검증, UAPI 생성
 │   ├── tunnel.go                 # wireguard-go + gVisor netstack 터널, 워치독
 │   ├── resolver.go / dialer.go   # 터널 DNS 리졸버, 다중 주소 연결
+│   ├── connlog.go                # 연결 기록 (SNI·HTTP 주소 추출)
 │   ├── socks5.go / httpconnect.go# 인증 SOCKS5 / HTTP CONNECT 프록시
 │   ├── redirect.go / aux.go      # 소켓 투명 리다이렉트, WebKit 전용 리스너
 │   ├── media.go                  # AVPlayer용 로컬 미디어 프록시 (HLS 재작성)
@@ -190,7 +226,8 @@ AppTunnel/
 │   ├── *_test.go                 # 단위·종단 간 테스트
 │   └── build-engine.sh           # iOS arm64 정적 라이브러리 빌드
 ├── src/                          # Objective-C++ 트윅
-│   ├── ATNCore.h / .mm           # 런타임 후킹, 키체인, 상태·진단
+│   ├── ATNCore.h / .mm           # 런타임 후킹, 키체인·프로필, 상태·진단
+│   ├── ATNDebugLog.mm            # 연결 기록 (디버그)
 │   ├── ATNSocketHooks.h / .mm    # 앱 이미지 한정 소켓 함수 재바인딩
 │   ├── ATNSocketPolicy.h / .c    # 소켓 리다이렉트·UDP 차단 정책
 │   ├── ATNTriggerManager.h / .mm # 볼륨 버튼 단축 입력, 플로팅 버튼

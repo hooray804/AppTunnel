@@ -24,6 +24,7 @@ static NSString *ATNDecodeConfData(NSData *data) {
 
 typedef NS_ENUM(NSInteger, ATNSection) {
     ATNSectionControl = 0,
+    ATNSectionProfiles,
     ATNSectionProfileOrServer,
     ATNSectionCompatibility,
     ATNSectionLeakProtection,
@@ -155,6 +156,8 @@ static NSString *ATNFormatBytes(long long b) {
 @property(nonatomic, strong) UISwitch *mediaSwitch;
 
 @property(nonatomic, copy, nullable) NSDictionary *wgSummary;
+@property(nonatomic, copy) NSArray<NSDictionary *> *profiles;
+@property(nonatomic, strong) UISwitch *debugSwitch;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *checks;
 @property(nonatomic, copy, nullable) NSString *countrySummary;
 @property(nonatomic, copy, nullable) NSString *diagSummary;
@@ -197,20 +200,18 @@ static NSString *ATNFormatBytes(long long b) {
     self.extendedSwitch = [self makeSwitch:ATNSettingExtendedRouting() action:@selector(compatSwitchChanged:)];
     self.webRTCSwitch = [self makeSwitch:ATNSettingWebRTCBlock() action:@selector(compatSwitchChanged:)];
     self.mediaSwitch = [self makeSwitch:ATNSettingMediaRouting() action:@selector(compatSwitchChanged:)];
+    self.debugSwitch = [self makeSwitch:ATNSettingDebugLog() action:@selector(debugLogChanged:)];
+    self.profiles = @[];
 
     self.modeControl = [[UISegmentedControl alloc] initWithItems:@[@"WireGuard", @"HTTP", @"HTTPS", @"SOCKS5"]];
-    self.modeControl.selectedSegmentIndex = [self indexForMode:ATNSettingMode()];
     [self.modeControl addTarget:self action:@selector(modeChanged:) forControlEvents:UIControlEventValueChanged];
 
-    NSDictionary<NSString *, NSString *> *srv = ATNSettingProxyServer();
-    self.hostField = [self makeField:@"예: proxy.example.com" text:srv[@"host"] kb:UIKeyboardTypeURL secure:NO];
-    self.portField = [self makeField:@"예: 8080" text:srv[@"port"] kb:UIKeyboardTypeNumberPad secure:NO];
-    self.userField = [self makeField:@"선택 사항" text:srv[@"username"] kb:UIKeyboardTypeASCIICapable secure:NO];
-    self.passField = [self makeField:ATNHasStoredProxyPassword() ? @"저장됨 (변경 시 입력)" : @"선택 사항"
-                                text:@""
-                                  kb:UIKeyboardTypeASCIICapable
-                              secure:YES];
+    self.hostField = [self makeField:@"예: proxy.example.com" text:@"" kb:UIKeyboardTypeURL secure:NO];
+    self.portField = [self makeField:@"예: 8080" text:@"" kb:UIKeyboardTypeNumberPad secure:NO];
+    self.userField = [self makeField:@"선택 사항" text:@"" kb:UIKeyboardTypeASCIICapable secure:NO];
+    self.passField = [self makeField:@"선택 사항" text:@"" kb:UIKeyboardTypeASCIICapable secure:YES];
 
+    [self reloadConnectionFields];
     [self reloadAll];
 }
 
@@ -286,8 +287,22 @@ static NSString *ATNFormatBytes(long long b) {
     return ATNNeedsRestart();
 }
 
+// Loads the mode and proxy fields from wherever connection settings live
+// now (selected profile or this app). Not part of reloadAll so that edits
+// in progress survive unrelated refreshes.
+- (void)reloadConnectionFields {
+    self.modeControl.selectedSegmentIndex = [self indexForMode:ATNSettingMode()];
+    NSDictionary<NSString *, NSString *> *srv = ATNSettingProxyServer();
+    self.hostField.text = srv[@"host"];
+    self.portField.text = srv[@"port"];
+    self.userField.text = srv[@"username"];
+    self.passField.text = @"";
+}
+
 - (void)reloadAll {
     self.wgSummary = ATNStoredWGConfigSummary();
+    self.profiles = ATNListProfiles(NULL);
+    self.debugSwitch.on = ATNSettingDebugLog();
     self.enabledSwitch.on = ATNSettingEnabled();
     self.webViewSwitch.on = ATNSettingWebViewProxy();
     self.lanBypassSwitch.on = ATNSettingBypassLAN();
@@ -440,7 +455,9 @@ static NSString *ATNFormatBytes(long long b) {
             err ? [NSString stringWithFormat:@": %@", err] : @""];
     }
     if (st == ATNTunnelStateBlocked) {
-        return @"프록시 설정이나 키체인을 읽지 못해 트래픽을 차단하고 있습니다. 설정을 확인한 뒤 앱을 재시작하세요.";
+        NSString *reason = ATNBlockReason();
+        return reason ? [NSString stringWithFormat:@"%@ 트래픽을 차단하고 있습니다. 설정을 확인한 뒤 앱을 재시작하세요.", reason]
+                      : @"프록시 설정이나 키체인을 읽지 못해 트래픽을 차단하고 있습니다. 설정을 확인한 뒤 앱을 재시작하세요.";
     }
     if (st == ATNTunnelStateExternalProxy) {
         NSDictionary *c = ATNHookCounters();
@@ -546,7 +563,7 @@ static NSString *ATNFormatBytes(long long b) {
         return;
     }
     if ([txt lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > kATNMaxConfBytes) {
-        [self showAlert:@"프로필 오류" message:@"클립보드 내용이 너무 큽니다 (최대 64KB)."];
+        [self showAlert:@"설정 오류" message:@"클립보드 내용이 너무 큽니다 (최대 64KB)."];
         return;
     }
     [self applyWGConf:txt];
@@ -555,19 +572,23 @@ static NSString *ATNFormatBytes(long long b) {
 - (void)applyWGConf:(NSString *)txt {
     NSString *err = nil;
     if (!ATNImportWGConfig(txt, &err)) {
-        [self showAlert:@"프로필 오류" message:err ?: @"유효하지 않은 WireGuard 설정입니다."];
+        [self showAlert:@"설정 오류" message:err ?: @"유효하지 않은 WireGuard 설정입니다."];
         return;
     }
     ATNSaveConnectionSettings(ATNModeWireGuard, nil, nil, nil, nil, NULL);
     ATNSetSettingEnabled(YES);
     self.modeControl.selectedSegmentIndex = 0;
-    ATNShowToast(@"프로필을 저장했습니다. 앱을 재시작하면 연결됩니다");
+    ATNShowToast(@"WireGuard 설정을 저장했습니다. 앱을 재시작하면 연결됩니다");
     [self reloadAll];
 }
 
 - (void)deleteWGConf {
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"WireGuard 프로필 삭제"
-                                                                message:@"키체인에서 .conf 프로필을 삭제하고 VPN을 비활성화합니다."
+    NSString *profileName = ATNSelectedProfileName();
+    NSString *msg = profileName
+        ? [NSString stringWithFormat:@"'%@' 프로필에서 .conf 설정을 지우고 이 앱의 VPN을 끕니다. 이 프로필을 쓰는 다른 앱도 연결할 수 없게 됩니다.", profileName]
+        : @"키체인에서 .conf 설정을 삭제하고 VPN을 끕니다.";
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"WireGuard 설정 삭제"
+                                                                message:msg
                                                          preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"취소" style:UIAlertActionStyleCancel handler:nil]];
     [ac addAction:[UIAlertAction actionWithTitle:@"삭제" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
@@ -577,7 +598,7 @@ static NSString *ATNFormatBytes(long long b) {
             [self showAlert:@"삭제 실패" message:err ?: @"삭제할 수 없습니다."];
             return;
         }
-        ATNShowToast(@"프로필을 삭제했습니다");
+        ATNShowToast(@"WireGuard 설정을 삭제했습니다");
         [self reloadAll];
     }]];
     [self presentViewController:ac animated:YES completion:nil];
@@ -605,6 +626,177 @@ static NSString *ATNFormatBytes(long long b) {
         return;
     }
     [self applyWGConf:txt];
+}
+
+#pragma mark - Profiles
+
+- (NSString *)profilesFooter {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSString *pid = ATNSelectedProfileID();
+    if (pid && !ATNSelectedProfileName()) {
+        [parts addObject:@"⚠︎ 선택한 프로필을 찾을 수 없어 연결이 차단됩니다. 다른 항목을 고르세요."];
+    }
+    [parts addObject:@"프로필에 WireGuard 또는 프록시 설정을 저장해 두고 앱마다 골라 쓸 수 있습니다. 어떤 항목을 쓸지는 앱마다 따로 정해지고, 앱을 다시 실행하면 적용됩니다. 밀어서 이름을 바꾸거나 삭제할 수 있습니다."];
+    switch (ATNCurrentVaultSharing()) {
+        case ATNVaultSharingShared:
+            [parts addObject:@"이 앱의 키체인은 같은 인증서로 서명한 다른 앱(또는 LiveContainer 안의 앱)과 공유됩니다. 프로필 목록과 '이 앱의 연결 설정'의 WireGuard 설정·프록시 비밀번호가 그 앱들과 함께 쓰이므로, 앱마다 다른 서버를 쓰려면 프로필을 고르세요."];
+            break;
+        case ATNVaultSharingAppOnly:
+            [parts addObject:@"이 앱의 키체인은 이 앱 전용입니다. 프로필도 이 앱에서만 보입니다."];
+            break;
+        default:
+            break;
+    }
+    return [parts componentsJoinedByString:@"\n\n"];
+}
+
+- (void)selectProfile:(NSDictionary *)profile {
+    NSString *pid = profile[@"id"];
+    if ([pid ?: @"" isEqualToString:ATNSelectedProfileID() ?: @""]) return;
+    if (profile && ![profile[@"readable"] boolValue]) {
+        [self showAlert:@"프로필을 쓸 수 없음" message:@"이 버전에서 읽을 수 없는 프로필입니다. 최신 버전의 AppTunnel에서 확인하세요."];
+        return;
+    }
+    [self.view endEditing:YES];
+    NSString *err = nil;
+    if (!ATNSelectProfile(pid, &err)) {
+        [self showAlert:@"프로필 선택 실패" message:err ?: @"프로필을 선택할 수 없습니다."];
+        [self reloadAll];
+        return;
+    }
+    [self reloadConnectionFields];
+    [self reloadAll];
+    BOOL configured = profile ? [profile[@"configured"] boolValue]
+                              : ([ATNSettingMode() isEqualToString:ATNModeWireGuard] ? ATNHasStoredWGConfig() : ATNSettingProxyServer()[@"host"].length > 0);
+    if (!configured) {
+        ATNShowToast(@"아직 연결 설정이 없습니다. 아래에서 설정하세요");
+    } else if (ATNSettingEnabled()) {
+        ATNShowToast(@"앱 재시작 후 적용됩니다");
+    }
+}
+
+- (void)createProfileTapped {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"새 프로필"
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    NSString *current = ATNSelectedProfileName();
+    NSString *copyTitle = current ? [NSString stringWithFormat:@"'%@' 복제", current] : @"이 앱의 연결 설정으로 만들기";
+    [sheet addAction:[UIAlertAction actionWithTitle:copyTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        [self promptProfileName:nil title:@"프로필 이름" completion:^(NSString *name) { [self createProfileNamed:name copyCurrent:YES]; }];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"빈 프로필" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        [self promptProfileName:nil title:@"프로필 이름" completion:^(NSString *name) { [self createProfileNamed:name copyCurrent:NO]; }];
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:@"취소" style:UIAlertActionStyleCancel handler:nil]];
+    UIPopoverPresentationController *pop = sheet.popoverPresentationController;
+    if (pop) {
+        pop.sourceView = self.tableView;
+        NSIndexPath *ip = [NSIndexPath indexPathForRow:(NSInteger)self.profiles.count + 1 inSection:ATNSectionProfiles];
+        pop.sourceRect = [self.tableView rectForRowAtIndexPath:ip];
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)promptProfileName:(NSString *)initial title:(NSString *)title completion:(void (^)(NSString *name))completion {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:@"1~40자" preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = initial ?: @"";
+        tf.placeholder = @"예: 일본 서버";
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak UIAlertController *weakAC = ac;
+    [ac addAction:[UIAlertAction actionWithTitle:@"취소" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"저장" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        (void)a;
+        completion(weakAC.textFields.firstObject.text ?: @"");
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)createProfileNamed:(NSString *)name copyCurrent:(BOOL)copyCurrent {
+    NSString *err = nil;
+    NSString *pid = ATNCreateProfile(name, copyCurrent, &err);
+    if (!pid) {
+        [self showAlert:@"프로필을 만들지 못했습니다" message:err ?: @"다시 시도하세요."];
+        return;
+    }
+    [self reloadAll];
+    // Selecting the new profile is left to the user (one tap), so making a
+    // profile never changes what this app connects with by itself.
+    ATNShowToast(@"프로필을 만들었습니다. 눌러서 이 앱에 적용하세요");
+}
+
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView;
+    if (indexPath.section != ATNSectionProfiles || indexPath.row < 1 || indexPath.row > (NSInteger)self.profiles.count) return nil;
+    NSDictionary *p = self.profiles[(NSUInteger)indexPath.row - 1];
+    UIContextualAction *del = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive title:@"삭제"
+        handler:^(UIContextualAction *action, UIView *view, void (^done)(BOOL)) {
+            (void)action; (void)view;
+            [self confirmDeleteProfile:p];
+            done(YES);
+        }];
+    UIContextualAction *rename = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal title:@"이름 변경"
+        handler:^(UIContextualAction *action, UIView *view, void (^done)(BOOL)) {
+            (void)action; (void)view;
+            [self promptProfileName:p[@"name"] title:@"이름 변경" completion:^(NSString *name) {
+                NSString *err = nil;
+                if (!ATNRenameProfile(p[@"id"], name, &err)) {
+                    [self showAlert:@"이름을 바꾸지 못했습니다" message:err ?: @"다시 시도하세요."];
+                }
+                [self reloadAll];
+            }];
+            done(YES);
+        }];
+    rename.backgroundColor = UIColor.systemBlueColor;
+    NSArray *actions = [p[@"readable"] boolValue] ? @[del, rename] : @[del];
+    UISwipeActionsConfiguration *cfg = [UISwipeActionsConfiguration configurationWithActions:actions];
+    cfg.performsFirstActionWithFullSwipe = NO;
+    return cfg;
+}
+
+- (void)confirmDeleteProfile:(NSDictionary *)p {
+    BOOL inUse = [p[@"id"] isEqualToString:ATNSelectedProfileID() ?: @""];
+    NSString *msg = inUse
+        ? @"이 앱이 쓰고 있는 프로필입니다. 삭제하면 이 앱의 VPN이 꺼집니다. 이 프로필을 쓰는 다른 앱은 다음 실행부터 연결이 차단됩니다."
+        : @"이 프로필을 쓰는 다른 앱은 다음 실행부터 연결이 차단됩니다.";
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"'%@' 삭제", p[@"name"]]
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"취소" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"삭제" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        (void)a;
+        NSString *err = nil;
+        if (!ATNDeleteProfile(p[@"id"], &err)) {
+            [self showAlert:@"삭제 실패" message:err ?: @"삭제할 수 없습니다."];
+            return;
+        }
+        if (inUse) [self reloadConnectionFields];
+        ATNShowToast(@"프로필을 삭제했습니다");
+        [self reloadAll];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+#pragma mark - Debug Log
+
+- (NSArray<NSString *> *)diagnosticsRows {
+    NSMutableArray<NSString *> *rows = [@[@"country", @"diag", @"report"] mutableCopy];
+    if (ATNIsActiveThisLaunch() && [ATNActiveMode() isEqualToString:ATNModeWireGuard]) [rows addObject:@"rebind"];
+    [rows addObject:@"debug"];
+    if (ATNDebugLogActive()) {
+        [rows addObject:@"debugView"];
+        [rows addObject:@"debugClear"];
+    }
+    return rows;
+}
+
+- (void)debugLogChanged:(UISwitch *)sw {
+    ATNSetSettingDebugLog(sw.on);
+    ATNShowToast(sw.on ? @"앱 재시작 후 기록을 시작합니다" : @"앱 재시작 후 기록을 멈춥니다");
+    [self rebuildHeaderCard];
 }
 
 #pragma mark - Diagnostics
@@ -745,13 +937,13 @@ static NSString *ATNFormatBytes(long long b) {
     (void)tableView;
     switch ((ATNSection)section) {
         case ATNSectionControl: return 2;
+        case ATNSectionProfiles: return (NSInteger)self.profiles.count + 2;
         case ATNSectionProfileOrServer:
             if ([self isWGSelected]) return self.wgSummary ? 4 : 2;
             return 5;
         case ATNSectionCompatibility: return 5;
         case ATNSectionLeakProtection: return 2;
-        case ATNSectionDiagnostics:
-            return (ATNIsActiveThisLaunch() && [ATNActiveMode() isEqualToString:ATNModeWireGuard]) ? 4 : 3;
+        case ATNSectionDiagnostics: return (NSInteger)[self diagnosticsRows].count;
         case ATNSectionAbout: return 3;
         default: return 0;
     }
@@ -761,7 +953,8 @@ static NSString *ATNFormatBytes(long long b) {
     (void)tableView;
     switch ((ATNSection)section) {
         case ATNSectionControl: return @"연결 제어";
-        case ATNSectionProfileOrServer: return [self isWGSelected] ? @"WireGuard 프로필" : @"외부 프록시 서버";
+        case ATNSectionProfiles: return @"프로필";
+        case ATNSectionProfileOrServer: return [self isWGSelected] ? @"WireGuard 설정" : @"외부 프록시 서버";
         case ATNSectionCompatibility: return @"범용 호환성 및 접근";
         case ATNSectionLeakProtection: return @"누수 방지";
         case ATNSectionDiagnostics: return @"연결 확인 및 진단";
@@ -784,6 +977,14 @@ static NSString *ATNFormatBytes(long long b) {
     }
     if (section == ATNSectionAbout) {
         return @"어느 화면에서든 볼륨 업 → 다운 → 업 → 다운을 누르면 이 설정을 열 수 있습니다.";
+    }
+    if (section == ATNSectionProfiles) return [self profilesFooter];
+    if (section == ATNSectionProfileOrServer) {
+        NSString *name = ATNSelectedProfileName();
+        return name ? [NSString stringWithFormat:@"여기서 바꾼 내용은 '%@' 프로필에 저장되며, 이 프로필을 쓰는 다른 앱에도 함께 적용됩니다.", name] : nil;
+    }
+    if (section == ATNSectionDiagnostics && [[self diagnosticsRows] containsObject:@"debug"]) {
+        return @"연결 기록은 앱이 요청한 URL과 터널로 나간 연결을 이번 실행 동안만 메모리에 남깁니다. HTTPS는 암호화되어 도메인까지만 보입니다. 켜고 끈 설정은 앱을 다시 실행하면 적용됩니다.";
     }
     return nil;
 }
@@ -815,6 +1016,32 @@ static NSString *ATNFormatBytes(long long b) {
             }
             break;
         }
+        case ATNSectionProfiles: {
+            NSString *selected = ATNSelectedProfileID();
+            NSInteger n = (NSInteger)self.profiles.count;
+            if (indexPath.row == 0) {
+                cell.textLabel.text = @"이 앱의 연결 설정";
+                cell.detailTextLabel.text = @"프로필 없이 이 앱에만 저장된 설정 사용";
+                cell.imageView.image = [UIImage systemImageNamed:@"app"];
+                cell.imageView.tintColor = UIColor.secondaryLabelColor;
+                cell.accessoryType = selected ? UITableViewCellAccessoryNone : UITableViewCellAccessoryCheckmark;
+            } else if (indexPath.row <= n) {
+                NSDictionary *p = self.profiles[(NSUInteger)indexPath.row - 1];
+                BOOL readable = [p[@"readable"] boolValue];
+                cell.textLabel.text = p[@"name"];
+                cell.detailTextLabel.text = !readable ? @"이 버전에서 읽을 수 없음"
+                    : ([p[@"configured"] boolValue] ? ATNModeTitle(p[@"mode"]) : [NSString stringWithFormat:@"%@ · 아직 설정 없음", ATNModeTitle(p[@"mode"])]);
+                cell.imageView.image = [UIImage systemImageNamed:@"person.crop.rectangle.stack"];
+                cell.imageView.tintColor = readable ? UIColor.systemBlueColor : UIColor.systemOrangeColor;
+                cell.accessoryType = [selected isEqualToString:p[@"id"]] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+            } else {
+                cell.textLabel.text = @"새 프로필 만들기";
+                cell.textLabel.textColor = UIColor.systemBlueColor;
+                cell.imageView.image = [UIImage systemImageNamed:@"plus.circle"];
+                cell.imageView.tintColor = UIColor.systemBlueColor;
+            }
+            break;
+        }
         case ATNSectionProfileOrServer: {
             if ([self isWGSelected]) {
                 BOOL has = self.wgSummary != nil;
@@ -840,7 +1067,7 @@ static NSString *ATNFormatBytes(long long b) {
                         cell.imageView.tintColor = UIColor.systemBlueColor;
                         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
                     } else {
-                        cell.textLabel.text = @"저장된 프로필 삭제";
+                        cell.textLabel.text = @"저장된 WireGuard 설정 삭제";
                         cell.textLabel.textColor = UIColor.systemRedColor;
                         cell.imageView.image = [UIImage systemImageNamed:@"trash"];
                         cell.imageView.tintColor = UIColor.systemRedColor;
@@ -916,28 +1143,43 @@ static NSString *ATNFormatBytes(long long b) {
             break;
         }
         case ATNSectionDiagnostics: {
-            if (indexPath.row == 0) {
+            NSString *row = [self diagnosticsRows][(NSUInteger)indexPath.row];
+            if ([row isEqualToString:@"country"]) {
                 cell.textLabel.text = @"출구 IP · 국가 확인";
                 cell.detailTextLabel.text = self.countrySummary ?: @"터널을 통해 외부 IP와 국가 코드를 확인합니다";
                 cell.imageView.image = [UIImage systemImageNamed:@"globe"];
                 cell.imageView.tintColor = UIColor.systemBlueColor;
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            } else if (indexPath.row == 1) {
+            } else if ([row isEqualToString:@"diag"]) {
                 cell.textLabel.text = @"연결 진단 실행";
                 cell.detailTextLabel.text = self.diagSummary ?: @"터널 DNS 및 HTTPS 연결 상태를 점검합니다";
                 cell.imageView.image = [UIImage systemImageNamed:@"stethoscope"];
                 cell.imageView.tintColor = UIColor.systemGreenColor;
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            } else if (indexPath.row == 2) {
+            } else if ([row isEqualToString:@"report"]) {
                 cell.textLabel.text = @"상세 진단 리포트 보기";
                 cell.detailTextLabel.text = @"훅 적용 횟수와 엔진 통계를 확인·복사합니다";
                 cell.imageView.image = [UIImage systemImageNamed:@"doc.text.magnifyingglass"];
                 cell.imageView.tintColor = UIColor.secondaryLabelColor;
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            } else {
+            } else if ([row isEqualToString:@"rebind"]) {
                 cell.textLabel.text = @"터널 소켓 수동 재바인딩";
                 cell.detailTextLabel.text = @"보통 자동으로 복구됩니다. 계속 응답이 없을 때만 사용하세요";
                 cell.textLabel.textColor = UIColor.systemBlueColor;
+            } else if ([row isEqualToString:@"debug"]) {
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+                cell.textLabel.text = @"연결 기록 (디버그)";
+                cell.detailTextLabel.text = ATNDebugLogActive() ? @"이번 실행에서 기록 중" : @"앱이 접속하는 주소를 기록합니다";
+                cell.accessoryView = self.debugSwitch;
+            } else if ([row isEqualToString:@"debugView"]) {
+                cell.textLabel.text = @"연결 기록 보기";
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu개 항목 · 최신순", (unsigned long)ATNDebugLogCount()];
+                cell.imageView.image = [UIImage systemImageNamed:@"list.bullet.rectangle"];
+                cell.imageView.tintColor = UIColor.systemIndigoColor;
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            } else {
+                cell.textLabel.text = @"연결 기록 지우기";
+                cell.textLabel.textColor = UIColor.systemRedColor;
             }
             break;
         }
@@ -985,13 +1227,27 @@ static NSString *ATNFormatBytes(long long b) {
         } else if (indexPath.row == 4) {
             [self saveProxyTapped];
         }
+    } else if (indexPath.section == ATNSectionProfiles) {
+        NSInteger n = (NSInteger)self.profiles.count;
+        if (indexPath.row == 0) [self selectProfile:nil];
+        else if (indexPath.row <= n) [self selectProfile:self.profiles[(NSUInteger)indexPath.row - 1]];
+        else [self createProfileTapped];
     } else if (indexPath.section == ATNSectionDiagnostics) {
-        if (indexPath.row == 0) [self runCountryCheck];
-        else if (indexPath.row == 1) [self runFullDiagnostics];
-        else if (indexPath.row == 2) [self showReportWithPrefix:nil];
-        else if (indexPath.row == 3) {
+        NSString *row = [self diagnosticsRows][(NSUInteger)indexPath.row];
+        if ([row isEqualToString:@"country"]) [self runCountryCheck];
+        else if ([row isEqualToString:@"diag"]) [self runFullDiagnostics];
+        else if ([row isEqualToString:@"report"]) [self showReportWithPrefix:nil];
+        else if ([row isEqualToString:@"rebind"]) {
             ATNRequestRebind(YES);
             ATNShowToast(@"터널 소켓 재바인딩을 요청했습니다");
+        } else if ([row isEqualToString:@"debugView"]) {
+            ATNReportViewController *vc = [[ATNReportViewController alloc] initWithTitle:@"연결 기록" text:ATNDebugLogText()];
+            UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+            [self presentViewController:nav animated:YES completion:nil];
+        } else if ([row isEqualToString:@"debugClear"]) {
+            ATNDebugLogClear();
+            ATNShowToast(@"연결 기록을 지웠습니다");
+            [self reloadAll];
         }
     } else if (indexPath.section == ATNSectionAbout) {
         if (indexPath.row == 0) {

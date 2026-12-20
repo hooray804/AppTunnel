@@ -28,7 +28,7 @@ NSString *const ATNModeSOCKS5 = @"socks5";
 #ifdef ATN_VERSION_RAW
 #define ATN_VERSION ATN_STR(ATN_VERSION_RAW)
 #else
-#define ATN_VERSION "1.0.0"
+#define ATN_VERSION "1.0.1"
 #endif
 #ifdef ATN_COMMIT_RAW
 #define ATN_COMMIT ATN_STR(ATN_COMMIT_RAW)
@@ -57,6 +57,13 @@ static NSString *const kPrefsKey = @"ATN.Settings.v1";
 static NSString *const kVaultService = @"com.apptunnel.vault";
 static NSString *const kVaultWGAccount = @"wg-conf";
 static NSString *const kVaultProxyPassAccount = @"proxy-pass";
+// Saved connection profiles: one Keychain item per profile (account = UUID,
+// label = name, data = JSON record). Which one this app uses is a per-app
+// preference ("profileID"); without it the app's own settings above apply,
+// exactly as in versions without profiles, so nothing needs migrating.
+static NSString *const kProfileService = @"com.apptunnel.profiles";
+static const NSInteger kProfileFormat = 1;
+static NSString *const kProfileIDPref = @"profileID";
 
 #pragma mark - Runtime State
 
@@ -101,6 +108,10 @@ static char *gExtPass = NULL;
 static dispatch_queue_t gSerialQueue;
 
 static NSDictionary *gLaunchNetworkSettings = nil;
+// Why traffic is blocked, when it is for a reason the user can fix (shown in
+// the settings header); nil otherwise.
+static NSString *gBlockReason = nil;
+static BOOL gDebugLog = NO;
 
 static atomic_uint gSessionsHooked;
 static atomic_uint gConfigsHooked;
@@ -118,6 +129,12 @@ static NSDictionary *LoadPrefs(void) {
 static void SavePref(NSString *key, id value) {
     NSMutableDictionary *d = [LoadPrefs() mutableCopy];
     d[key] = value;
+    [NSUserDefaults.standardUserDefaults setObject:d forKey:kPrefsKey];
+}
+
+static void RemovePref(NSString *key) {
+    NSMutableDictionary *d = [LoadPrefs() mutableCopy];
+    [d removeObjectForKey:key];
     [NSUserDefaults.standardUserDefaults setObject:d forKey:kPrefsKey];
 }
 
@@ -146,26 +163,42 @@ void ATNSetSettingWebRTCBlock(BOOL enabled) { SavePref(@"webRTCBlock", @(enabled
 BOOL ATNSettingMediaRouting(void) { return BoolPref(@"mediaRouting", YES); }
 void ATNSetSettingMediaRouting(BOOL enabled) { SavePref(@"mediaRouting", @(enabled)); }
 
+BOOL ATNSettingDebugLog(void) { return BoolPref(@"debugLog", NO); }
+void ATNSetSettingDebugLog(BOOL enabled) { SavePref(@"debugLog", @(enabled)); }
+
 BOOL ATNSettingFloatingButton(void) { return BoolPref(@"floatingButton", NO); }
 void ATNSetSettingFloatingButton(BOOL enabled) {
     SavePref(@"floatingButton", @(enabled));
     ATNTriggerSetFloatingVisible(enabled);
 }
 
-NSString *ATNSettingMode(void) {
-    NSString *m = LoadPrefs()[@"mode"];
-    if ([m isEqualToString:ATNModeHTTP] || [m isEqualToString:ATNModeHTTPS] || [m isEqualToString:ATNModeSOCKS5]) {
-        return m;
-    }
+static NSString *ModeOrDefault(id m) {
+    if ([m isEqual:ATNModeHTTP] || [m isEqual:ATNModeHTTPS] || [m isEqual:ATNModeSOCKS5]) return m;
     return ATNModeWireGuard;
 }
 
+static NSString *StringField(NSDictionary *d, NSString *key) {
+    id v = d[key];
+    return [v isKindOfClass:NSString.class] ? v : @"";
+}
+
+static NSString *SelectedProfileID(void) {
+    id v = LoadPrefs()[kProfileIDPref];
+    return ([v isKindOfClass:NSString.class] && [v length]) ? v : nil;
+}
+
+static NSMutableDictionary *ReadProfile(NSString *pid, OSStatus *outStatus, NSDate **outModified);
+
+NSString *ATNSettingMode(void) {
+    NSString *pid = SelectedProfileID();
+    if (pid) return ModeOrDefault(ReadProfile(pid, NULL, NULL)[@"mode"]);
+    return ModeOrDefault(LoadPrefs()[@"mode"]);
+}
+
 NSDictionary<NSString *, NSString *> *ATNSettingProxyServer(void) {
-    NSDictionary *d = LoadPrefs();
-    NSString *host = [d[@"host"] isKindOfClass:NSString.class] ? d[@"host"] : @"";
-    NSString *port = [d[@"port"] isKindOfClass:NSString.class] ? d[@"port"] : @"";
-    NSString *user = [d[@"username"] isKindOfClass:NSString.class] ? d[@"username"] : @"";
-    return @{@"host": host, @"port": port, @"username": user};
+    NSString *pid = SelectedProfileID();
+    NSDictionary *d = pid ? (ReadProfile(pid, NULL, NULL) ?: @{}) : LoadPrefs();
+    return @{@"host": StringField(d, @"host"), @"port": StringField(d, @"port"), @"username": StringField(d, @"username")};
 }
 
 // Incremented whenever Keychain-held secrets change (WireGuard profile,
@@ -188,7 +221,18 @@ static NSDictionary *NetworkSettingsSnapshot(void) {
         @"webRTCBlock": @(ATNSettingWebRTCBlock()),
         @"mediaRouting": @(ATNSettingMediaRouting()),
         @"secretsRev": @([LoadPrefs()[@"secretsRev"] integerValue]),
+        @"debugLog": @(ATNSettingDebugLog()),
     } mutableCopy];
+    // A profile may be edited from another app that shares the Keychain;
+    // its modification date makes that show up as "restart needed" here.
+    NSString *pid = SelectedProfileID();
+    if (pid) {
+        NSDate *mod = nil;
+        OSStatus st = errSecSuccess;
+        ReadProfile(pid, &st, &mod);
+        d[@"profileID"] = pid;
+        d[@"profileStamp"] = mod ? @(mod.timeIntervalSince1970) : @(st);
+    }
     if (![mode isEqualToString:ATNModeWireGuard]) {
         [d addEntriesFromDictionary:ATNSettingProxyServer()];
     }
@@ -203,6 +247,8 @@ BOOL ATNNeedsRestart(void) {
 }
 
 BOOL ATNIsActiveThisLaunch(void) { return gActive; }
+NSString *ATNBlockReason(void) { return gBlockReason; }
+BOOL ATNDebugLogActive(void) { return gActive && gDebugLog; }
 NSString *ATNActiveMode(void) { return gActive ? gActiveMode : @""; }
 ATNTunnelState ATNCurrentState(void) { return (ATNTunnelState)atomic_load(&gState); }
 
@@ -277,14 +323,6 @@ static NSString *VaultReadString(NSString *account, OSStatus *outStatus) {
     return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
 
-BOOL ATNHasStoredProxyPassword(void) {
-    return VaultReadString(kVaultProxyPassAccount, NULL).length > 0;
-}
-
-BOOL ATNHasStoredWGConfig(void) {
-    return VaultReadString(kVaultWGAccount, NULL).length > 0;
-}
-
 static NSDictionary *ParseGoJSON(char *raw) {
     if (!raw) return nil;
     NSData *data = [NSData dataWithBytes:raw length:strlen(raw)];
@@ -304,35 +342,6 @@ NSDictionary *ATNInspectWGConfig(NSString *confText, NSString **errorOut) {
         return nil;
     }
     return res;
-}
-
-BOOL ATNImportWGConfig(NSString *confText, NSString **errorOut) {
-    if (!ATNInspectWGConfig(confText, errorOut)) return NO;
-    OSStatus st = VaultWrite(kVaultWGAccount, [confText dataUsingEncoding:NSUTF8StringEncoding]);
-    if (st != errSecSuccess) {
-        if (errorOut) *errorOut = [NSString stringWithFormat:@"키체인 저장 오류 (%d)", (int)st];
-        return NO;
-    }
-    BumpSecretsRevision();
-    return YES;
-}
-
-BOOL ATNDeleteWGConfig(NSString **errorOut) {
-    OSStatus st = SecItemDelete((__bridge CFDictionaryRef)VaultQuery(kVaultWGAccount));
-    if (st != errSecSuccess && st != errSecItemNotFound) {
-        if (errorOut) *errorOut = [NSString stringWithFormat:@"키체인 삭제 오류 (%d)", (int)st];
-        return NO;
-    }
-    if (st == errSecSuccess) BumpSecretsRevision();
-    if ([ATNSettingMode() isEqualToString:ATNModeWireGuard]) {
-        ATNSetSettingEnabled(NO);
-    }
-    return YES;
-}
-
-NSDictionary *ATNStoredWGConfigSummary(void) {
-    NSString *raw = VaultReadString(kVaultWGAccount, NULL);
-    return raw.length ? ATNInspectWGConfig(raw, NULL) : nil;
 }
 
 static BOOL ValidateProxyServer(NSString *mode, NSString *host, NSString *port, NSString *user, NSString **errorOut) {
@@ -359,16 +368,200 @@ static BOOL ValidateProxyServer(NSString *mode, NSString *host, NSString *port, 
     return YES;
 }
 
+#pragma mark - Profiles
+
+static NSMutableDictionary *ProfileQuery(NSString *pid) {
+    return [@{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: kProfileService,
+        (__bridge id)kSecAttrAccount: pid,
+    } mutableCopy];
+}
+
+// Reads a profile record. Returns nil with *outStatus set to the Keychain
+// status, or to errSecDecode when the item is not a profile this version
+// understands (written by a newer version, or damaged); such items are
+// never modified.
+static NSMutableDictionary *ReadProfile(NSString *pid, OSStatus *outStatus, NSDate **outModified) {
+    if (outStatus) *outStatus = errSecItemNotFound;
+    if (!pid.length) return nil;
+    NSMutableDictionary *q = ProfileQuery(pid);
+    q[(__bridge id)kSecReturnData] = @YES;
+    q[(__bridge id)kSecReturnAttributes] = @YES;
+    q[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+    CFTypeRef ref = NULL;
+    OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &ref);
+    if (outStatus) *outStatus = st;
+    if (st != errSecSuccess || !ref) return nil;
+    NSDictionary *item = CFBridgingRelease(ref);
+    if (![item isKindOfClass:NSDictionary.class]) {
+        if (outStatus) *outStatus = errSecDecode;
+        return nil;
+    }
+    if (outModified) {
+        id mod = item[(__bridge id)kSecAttrModificationDate];
+        *outModified = [mod isKindOfClass:NSDate.class] ? mod : nil;
+    }
+    NSData *data = item[(__bridge id)kSecValueData];
+    id rec = [data isKindOfClass:NSData.class] ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    id v = [rec isKindOfClass:NSDictionary.class] ? rec[@"v"] : nil;
+    if (![v isKindOfClass:NSNumber.class] || [v integerValue] < 1 || [v integerValue] > kProfileFormat) {
+        if (outStatus) *outStatus = errSecDecode;
+        return nil;
+    }
+    return [rec mutableCopy];
+}
+
+static NSString *ProfileName(NSDictionary *rec) {
+    NSString *n = StringField(rec, @"name");
+    return n.length ? n : @"이름 없는 프로필";
+}
+
+// Writes a whole record (create, or replace an existing item in one
+// SecItemUpdate, so a reader never sees a partial profile). Keys this
+// version does not know are kept as they are, so a later version can add
+// fields to format 1 without this one dropping them when it edits a profile.
+static OSStatus StoreProfile(NSString *pid, NSDictionary *rec, BOOL create) {
+    NSMutableDictionary *out = [rec mutableCopy] ?: [NSMutableDictionary dictionary];
+    for (NSString *k in @[@"name", @"mode", @"conf", @"host", @"port", @"username", @"password"]) {
+        id v = out[k];
+        if (v && !([v isKindOfClass:NSString.class] && [v length])) [out removeObjectForKey:k];
+    }
+    out[@"mode"] = ModeOrDefault(rec[@"mode"]);
+    out[@"v"] = @(kProfileFormat);
+    NSData *data = [NSJSONSerialization dataWithJSONObject:out options:0 error:NULL];
+    if (!data) return errSecParam;
+    NSDictionary *attrs = @{
+        (__bridge id)kSecValueData: data,
+        (__bridge id)kSecAttrLabel: ProfileName(out),
+        (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+    };
+    if (!create) {
+        return SecItemUpdate((__bridge CFDictionaryRef)ProfileQuery(pid), (__bridge CFDictionaryRef)attrs);
+    }
+    NSMutableDictionary *q = ProfileQuery(pid);
+    [q addEntriesFromDictionary:attrs];
+    return SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+}
+
+static NSString *ProfileErrorText(OSStatus st) {
+    if (st == errSecItemNotFound) return @"프로필이 삭제되었습니다. 다른 앱에서 지웠을 수 있습니다.";
+    if (st == errSecDecode) return @"이 버전에서 읽을 수 없는 프로필입니다. 최신 버전에서 수정하세요.";
+    if (st == errSecInteractionNotAllowed) return @"기기 잠금을 해제한 뒤 다시 시도하세요.";
+    return [NSString stringWithFormat:@"키체인 오류 (%d)", (int)st];
+}
+
+// Read-modify-write of one profile. Refuses to touch a record it cannot
+// read, so an unknown or damaged item is never overwritten.
+static BOOL UpdateProfile(NSString *pid, void (^mutate)(NSMutableDictionary *rec), NSString **errorOut) {
+    OSStatus st = errSecSuccess;
+    NSMutableDictionary *rec = ReadProfile(pid, &st, NULL);
+    if (!rec) {
+        if (errorOut) *errorOut = ProfileErrorText(st);
+        return NO;
+    }
+    mutate(rec);
+    st = StoreProfile(pid, rec, NO);
+    if (st != errSecSuccess) {
+        if (errorOut) *errorOut = ProfileErrorText(st);
+        return NO;
+    }
+    return YES;
+}
+
+static NSString *CleanProfileName(NSString *name, NSString **errorOut) {
+    NSString *n = [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
+    if (!n.length || n.length > 40) {
+        if (errorOut) *errorOut = @"프로필 이름은 1~40자로 입력하세요.";
+        return nil;
+    }
+    return n;
+}
+
+#pragma mark - Active Connection Settings
+
+// Connection settings live in the selected profile, or, with none selected,
+// in this app's own preferences and Keychain items (the pre-profile layout,
+// still read and written exactly as before).
+
+static NSString *ActiveWGConf(OSStatus *outStatus) {
+    NSString *pid = SelectedProfileID();
+    if (!pid) return VaultReadString(kVaultWGAccount, outStatus);
+    NSDictionary *rec = ReadProfile(pid, outStatus, NULL);
+    NSString *conf = StringField(rec, @"conf");
+    if (rec && !conf.length && outStatus) *outStatus = errSecItemNotFound;
+    return conf.length ? conf : nil;
+}
+
+static NSString *ActiveProxyPassword(OSStatus *outStatus) {
+    NSString *pid = SelectedProfileID();
+    if (!pid) return VaultReadString(kVaultProxyPassAccount, outStatus);
+    NSDictionary *rec = ReadProfile(pid, outStatus, NULL);
+    NSString *pass = StringField(rec, @"password");
+    if (rec && !pass.length && outStatus) *outStatus = errSecItemNotFound;
+    return pass.length ? pass : nil;
+}
+
+BOOL ATNHasStoredProxyPassword(void) {
+    return ActiveProxyPassword(NULL).length > 0;
+}
+
+BOOL ATNHasStoredWGConfig(void) {
+    return ActiveWGConf(NULL).length > 0;
+}
+
+NSDictionary *ATNStoredWGConfigSummary(void) {
+    NSString *raw = ActiveWGConf(NULL);
+    return raw.length ? ATNInspectWGConfig(raw, NULL) : nil;
+}
+
+BOOL ATNImportWGConfig(NSString *confText, NSString **errorOut) {
+    if (!ATNInspectWGConfig(confText, errorOut)) return NO;
+    NSString *pid = SelectedProfileID();
+    if (pid) {
+        return UpdateProfile(pid, ^(NSMutableDictionary *rec) { rec[@"conf"] = confText; }, errorOut);
+    }
+    OSStatus st = VaultWrite(kVaultWGAccount, [confText dataUsingEncoding:NSUTF8StringEncoding]);
+    if (st != errSecSuccess) {
+        if (errorOut) *errorOut = [NSString stringWithFormat:@"키체인 저장 오류 (%d)", (int)st];
+        return NO;
+    }
+    BumpSecretsRevision();
+    return YES;
+}
+
+BOOL ATNDeleteWGConfig(NSString **errorOut) {
+    NSString *pid = SelectedProfileID();
+    if (pid) {
+        if (!UpdateProfile(pid, ^(NSMutableDictionary *rec) { [rec removeObjectForKey:@"conf"]; }, errorOut)) return NO;
+    } else {
+        OSStatus st = SecItemDelete((__bridge CFDictionaryRef)VaultQuery(kVaultWGAccount));
+        if (st != errSecSuccess && st != errSecItemNotFound) {
+            if (errorOut) *errorOut = [NSString stringWithFormat:@"키체인 삭제 오류 (%d)", (int)st];
+            return NO;
+        }
+        if (st == errSecSuccess) BumpSecretsRevision();
+    }
+    if ([ATNSettingMode() isEqualToString:ATNModeWireGuard]) {
+        ATNSetSettingEnabled(NO);
+    }
+    return YES;
+}
+
 BOOL ATNSaveConnectionSettings(NSString *mode,
                                NSString *host,
                                NSString *port,
                                NSString *username,
                                NSString *password,
                                NSString **errorOut) {
+    NSString *pid = SelectedProfileID();
     if ([mode isEqualToString:ATNModeWireGuard]) {
         if (!ATNHasStoredWGConfig()) {
             if (errorOut) *errorOut = @"먼저 WireGuard .conf 프로필을 가져오세요.";
             return NO;
+        }
+        if (pid) {
+            return UpdateProfile(pid, ^(NSMutableDictionary *rec) { rec[@"mode"] = ATNModeWireGuard; }, errorOut);
         }
         SavePref(@"mode", ATNModeWireGuard);
         return YES;
@@ -377,6 +570,16 @@ BOOL ATNSaveConnectionSettings(NSString *mode,
     NSString *p = [port stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] ?: @"";
     NSString *u = username ?: @"";
     if (!ValidateProxyServer(mode, h, p, u, errorOut)) return NO;
+
+    if (pid) {
+        return UpdateProfile(pid, ^(NSMutableDictionary *rec) {
+            rec[@"mode"] = mode;
+            rec[@"host"] = h;
+            rec[@"port"] = p;
+            rec[@"username"] = u;
+            if (password != nil) rec[@"password"] = password; // empty removes it (see StoreProfile)
+        }, errorOut);
+    }
 
     if (password != nil) {
         OSStatus st = password.length
@@ -396,6 +599,159 @@ BOOL ATNSaveConnectionSettings(NSString *mode,
     d[@"username"] = u;
     [NSUserDefaults.standardUserDefaults setObject:d forKey:kPrefsKey];
     return YES;
+}
+
+#pragma mark - Profile Management
+
+NSArray<NSDictionary *> *ATNListProfiles(NSString **errorOut) {
+    NSDictionary *q = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: kProfileService,
+        (__bridge id)kSecReturnAttributes: @YES,
+        (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitAll,
+    };
+    CFTypeRef ref = NULL;
+    OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &ref);
+    if (st == errSecItemNotFound) return @[];
+    if (st != errSecSuccess || !ref) {
+        if (errorOut) *errorOut = ProfileErrorText(st);
+        return @[];
+    }
+    NSArray *items = CFBridgingRelease(ref);
+    if (![items isKindOfClass:NSArray.class]) return @[];
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray array];
+    for (NSDictionary *attrs in items) {
+        if (![attrs isKindOfClass:NSDictionary.class]) continue;
+        NSString *pid = attrs[(__bridge id)kSecAttrAccount];
+        if (![pid isKindOfClass:NSString.class] || !pid.length) continue;
+        OSStatus rst = errSecSuccess;
+        NSDictionary *rec = ReadProfile(pid, &rst, NULL);
+        NSString *label = [attrs[(__bridge id)kSecAttrLabel] isKindOfClass:NSString.class] ? attrs[(__bridge id)kSecAttrLabel] : @"";
+        NSDate *created = [attrs[(__bridge id)kSecAttrCreationDate] isKindOfClass:NSDate.class]
+            ? attrs[(__bridge id)kSecAttrCreationDate] : NSDate.distantPast;
+        NSString *mode = ModeOrDefault(rec[@"mode"]);
+        BOOL configured = [mode isEqualToString:ATNModeWireGuard] ? StringField(rec, @"conf").length > 0
+                                                                 : StringField(rec, @"host").length > 0;
+        [out addObject:@{
+            @"id": pid,
+            @"name": rec ? ProfileName(rec) : (label.length ? label : @"이름 없는 프로필"),
+            @"mode": mode,
+            @"readable": @(rec != nil),
+            @"configured": @(rec != nil && configured),
+            @"created": created,
+        }];
+    }
+    [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSComparisonResult r = [a[@"created"] compare:b[@"created"]];
+        return r != NSOrderedSame ? r : [a[@"id"] compare:b[@"id"]];
+    }];
+    return out;
+}
+
+NSString *ATNSelectedProfileID(void) { return SelectedProfileID(); }
+
+NSString *ATNSelectedProfileName(void) {
+    NSString *pid = SelectedProfileID();
+    if (!pid) return nil;
+    NSDictionary *rec = ReadProfile(pid, NULL, NULL);
+    return rec ? ProfileName(rec) : nil;
+}
+
+BOOL ATNSelectProfile(NSString *pid, NSString **errorOut) {
+    if (!pid.length) {
+        RemovePref(kProfileIDPref);
+        return YES;
+    }
+    OSStatus st = errSecSuccess;
+    if (!ReadProfile(pid, &st, NULL)) {
+        if (errorOut) *errorOut = ProfileErrorText(st);
+        return NO;
+    }
+    SavePref(kProfileIDPref, pid);
+    return YES;
+}
+
+NSString *ATNCreateProfile(NSString *name, BOOL copyCurrent, NSString **errorOut) {
+    NSString *n = CleanProfileName(name, errorOut);
+    if (!n) return nil;
+    NSMutableDictionary *rec = [NSMutableDictionary dictionaryWithObject:ATNModeWireGuard forKey:@"mode"];
+    if (copyCurrent) {
+        NSString *cur = SelectedProfileID();
+        if (cur) {
+            OSStatus st = errSecSuccess;
+            NSMutableDictionary *src = ReadProfile(cur, &st, NULL);
+            if (!src) {
+                if (errorOut) *errorOut = ProfileErrorText(st);
+                return nil;
+            }
+            rec = src;
+        } else {
+            OSStatus cst = errSecSuccess, pst = errSecSuccess;
+            NSString *conf = VaultReadString(kVaultWGAccount, &cst);
+            NSString *pass = VaultReadString(kVaultProxyPassAccount, &pst);
+            if ((cst != errSecSuccess && cst != errSecItemNotFound) || (pst != errSecSuccess && pst != errSecItemNotFound)) {
+                if (errorOut) *errorOut = ProfileErrorText(cst != errSecSuccess && cst != errSecItemNotFound ? cst : pst);
+                return nil;
+            }
+            NSDictionary *prefs = LoadPrefs();
+            rec[@"mode"] = ModeOrDefault(prefs[@"mode"]);
+            rec[@"host"] = StringField(prefs, @"host");
+            rec[@"port"] = StringField(prefs, @"port");
+            rec[@"username"] = StringField(prefs, @"username");
+            if (conf) rec[@"conf"] = conf;
+            if (pass) rec[@"password"] = pass;
+        }
+    }
+    rec[@"name"] = n;
+    NSString *pid = NSUUID.UUID.UUIDString;
+    OSStatus st = StoreProfile(pid, rec, YES);
+    if (st != errSecSuccess) {
+        if (errorOut) *errorOut = ProfileErrorText(st);
+        return nil;
+    }
+    return pid;
+}
+
+BOOL ATNRenameProfile(NSString *pid, NSString *name, NSString **errorOut) {
+    NSString *n = CleanProfileName(name, errorOut);
+    if (!n) return NO;
+    return UpdateProfile(pid, ^(NSMutableDictionary *rec) { rec[@"name"] = n; }, errorOut);
+}
+
+BOOL ATNDeleteProfile(NSString *pid, NSString **errorOut) {
+    if (!pid.length) return NO;
+    OSStatus st = SecItemDelete((__bridge CFDictionaryRef)ProfileQuery(pid));
+    if (st != errSecSuccess && st != errSecItemNotFound) {
+        if (errorOut) *errorOut = ProfileErrorText(st);
+        return NO;
+    }
+    if ([SelectedProfileID() isEqualToString:pid]) {
+        // Do not fall back to this app's own settings silently: they may
+        // point elsewhere (or be empty). The user turns it on again.
+        RemovePref(kProfileIDPref);
+        ATNSetSettingEnabled(NO);
+    }
+    return YES;
+}
+
+ATNVaultSharing ATNCurrentVaultSharing(void) {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier;
+    for (NSString *service in @[kProfileService, kVaultService]) {
+        NSDictionary *q = @{
+            (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+            (__bridge id)kSecAttrService: service,
+            (__bridge id)kSecReturnAttributes: @YES,
+            (__bridge id)kSecMatchLimit: (__bridge id)kSecMatchLimitOne,
+        };
+        CFTypeRef ref = NULL;
+        if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &ref) != errSecSuccess || !ref) continue;
+        NSDictionary *attrs = CFBridgingRelease(ref);
+        NSString *group = [attrs isKindOfClass:NSDictionary.class] ? attrs[(__bridge id)kSecAttrAccessGroup] : nil;
+        if (![group isKindOfClass:NSString.class] || !group.length) continue;
+        if (bundleID.length && [group hasSuffix:[@"." stringByAppendingString:bundleID]]) return ATNVaultSharingAppOnly;
+        return ATNVaultSharingShared;
+    }
+    return ATNVaultSharingUnknown;
 }
 
 #pragma mark - Fail-Closed URLProtocol & Immutable Proxy Config
@@ -1084,7 +1440,21 @@ static void StartWGEngineAsync(void) {
         ATNTunnelState st = ATNCurrentState();
         if (st == ATNTunnelStateRunning) return;
         OSStatus vaultSt = errSecSuccess;
-        NSString *conf = VaultReadString(kVaultWGAccount, &vaultSt);
+        NSString *conf = ActiveWGConf(&vaultSt);
+        if (!conf.length && SelectedProfileID() && (vaultSt == errSecItemNotFound || vaultSt == errSecDecode)) {
+            // The selected profile was deleted or emptied (possibly from
+            // another app) after launch; nothing to retry.
+            gBlockReason = vaultSt == errSecDecode ? @"선택한 프로필을 이 버전에서 읽을 수 없습니다."
+                                                   : @"선택한 프로필에 WireGuard 설정이 없습니다.";
+            // Close the reserved proxy port so requests are refused at once
+            // instead of queueing on a listener nobody serves.
+            if (gReservedFD >= 0) {
+                close(gReservedFD);
+                gReservedFD = -1;
+            }
+            SetTunnelState(ATNTunnelStateBlocked);
+            return;
+        }
         if (!conf.length) {
             // Usually errSecInteractionNotAllowed (before first unlock); the
             // ProtectedDataDidBecomeAvailable observer restarts us then. Keep a
@@ -1097,6 +1467,7 @@ static void StartWGEngineAsync(void) {
             return;
         }
         SetTunnelState(ATNTunnelStateStarting);
+        if (gDebugLog) ATN_SetConnLog(1);
         int fd = gReservedFD;
         gReservedFD = -1;
         // On failure the engine keeps the loopback port bound (parked) and
@@ -1216,7 +1587,7 @@ static void StartExternalProxyMode(void) {
     }
     if (!gBlockTraffic && user.length) {
         OSStatus st = errSecSuccess;
-        pass = VaultReadString(kVaultProxyPassAccount, &st);
+        pass = ActiveProxyPassword(&st);
         if (st != errSecSuccess && st != errSecItemNotFound) gBlockTraffic = YES;
     }
     if (!gBlockTraffic) {
@@ -1313,6 +1684,15 @@ NSString *ATNBuildDiagnosticsReport(NSDictionary<NSString *, NSString *> *extraC
         ATNSettingWebViewProxy() ? @"on" : @"off",
         ATNSettingBypassLAN() ? @"on" : @"off",
         ATNSettingStrictFailClosed() ? @"on" : @"off"]];
+    // Profile names are the user's own text; the report says only whether one is used.
+    NSString *pid = SelectedProfileID();
+    NSString *profileState = !pid ? @"none (app settings)" : (ReadProfile(pid, NULL, NULL) ? @"selected" : @"selected but missing");
+    ATNVaultSharing sharing = ATNCurrentVaultSharing();
+    [lines addObject:[NSString stringWithFormat:@"Profile: %@ | saved %lu | keychain %@ | debug log %@",
+        profileState, (unsigned long)ATNListProfiles(NULL).count,
+        sharing == ATNVaultSharingAppOnly ? @"app-only" : (sharing == ATNVaultSharingShared ? @"shared" : @"unknown"),
+        gDebugLog ? @"on" : @"off"]];
+    if (gBlockReason) [lines addObject:[NSString stringWithFormat:@"Blocked: %@", gBlockReason]];
 
     NSDictionary *st = ATNEngineStatus();
     if ([st[@"running"] boolValue]) {
@@ -1419,6 +1799,27 @@ static void ATNEntryPoint(void) {
         gExtendedRouting = ATNSettingExtendedRouting() && !gSafeMode;
         gWebRTCBlock = ATNSettingWebRTCBlock();
         gMediaRouting = ATNSettingMediaRouting();
+        gDebugLog = ATNSettingDebugLog();
+        if (gDebugLog) ATNDebugLogInstall();
+
+        // A selected profile that is gone or unreadable is a configuration
+        // error: block rather than silently fall back to other settings.
+        // While the Keychain is still locked (before first unlock) the
+        // profile cannot be read yet; the WireGuard path waits for it.
+        NSString *pid = SelectedProfileID();
+        if (pid) {
+            OSStatus pst = errSecSuccess;
+            if (!ReadProfile(pid, &pst, NULL) && pst != errSecInteractionNotAllowed) {
+                gBlockReason = pst == errSecItemNotFound ? @"선택한 프로필이 삭제되었습니다. 다른 프로필을 고르세요."
+                                                         : @"선택한 프로필을 읽을 수 없습니다.";
+                gActiveMode = ATNModeWireGuard;
+                gBlockTraffic = YES;
+                gActive = YES;
+                SetTunnelState(ATNTunnelStateBlocked);
+                InstallNetworkHooks();
+                return;
+            }
+        }
         gActiveMode = ATNSettingMode();
 
         if (![gActiveMode isEqualToString:ATNModeWireGuard]) {

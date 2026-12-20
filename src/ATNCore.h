@@ -13,6 +13,15 @@ typedef NS_ENUM(NSInteger, ATNTunnelState) {
     ATNTunnelStateBlocked,
 };
 
+// Whether this app's Keychain items can be read by other apps (same signing
+// team with a shared access group, or LiveContainer), judged from the access
+// group of an existing AppTunnel item.
+typedef NS_ENUM(NSInteger, ATNVaultSharing) {
+    ATNVaultSharingUnknown = 0, // nothing stored yet
+    ATNVaultSharingAppOnly,
+    ATNVaultSharingShared,
+};
+
 FOUNDATION_EXPORT NSString *const ATNModeWireGuard;
 FOUNDATION_EXPORT NSString *const ATNModeHTTP;
 FOUNDATION_EXPORT NSString *const ATNModeHTTPS;
@@ -80,6 +89,29 @@ ATNTunnelState ATNCurrentState(void);
 NSDictionary *ATNEngineStatus(void);
 NSDictionary *ATNHookCounters(void);
 void ATNRequestRebind(BOOL manual);
+
+// Connection profiles (Keychain, this device only). The connection
+// settings above read and write the selected profile; with none selected
+// they use this app's own settings. Selection is per app.
+NSArray<NSDictionary *> *ATNListProfiles(NSString *_Nullable *_Nullable errorOut); // id, name, mode, readable, configured
+NSString *_Nullable ATNSelectedProfileID(void);
+NSString *_Nullable ATNSelectedProfileName(void); // nil if none, or if it cannot be read
+BOOL ATNSelectProfile(NSString *_Nullable profileID, NSString *_Nullable *_Nullable errorOut); // nil: this app's settings
+NSString *_Nullable ATNCreateProfile(NSString *name, BOOL copyCurrent, NSString *_Nullable *_Nullable errorOut);
+BOOL ATNRenameProfile(NSString *profileID, NSString *name, NSString *_Nullable *_Nullable errorOut);
+BOOL ATNDeleteProfile(NSString *profileID, NSString *_Nullable *_Nullable errorOut);
+ATNVaultSharing ATNCurrentVaultSharing(void);
+// Why traffic is blocked this launch, when the user can fix it; else nil.
+NSString *_Nullable ATNBlockReason(void);
+
+// Debug connection log (in memory, this launch only; applies from next launch)
+BOOL ATNSettingDebugLog(void);
+void ATNSetSettingDebugLog(BOOL enabled);
+BOOL ATNDebugLogActive(void);
+void ATNDebugLogInstall(void);
+NSString *ATNDebugLogText(void);
+NSUInteger ATNDebugLogCount(void);
+void ATNDebugLogClear(void);
 
 // WireGuard .conf Keychain vault (this device only)
 BOOL ATNHasStoredWGConfig(void);
