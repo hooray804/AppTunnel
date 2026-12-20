@@ -4,15 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: 'Decrypted IPA direct URL (leave blank if using ipa_path)'
-        required: false
+        description: 'Decrypted IPA direct URL'
+        required: true
         type: string
-        default: ''
-      ipa_path:
-        description: 'Path to .ipa in this repo (alternative to ipa_url, e.g. input/app.ipa)'
-        required: false
-        type: string
-        default: ''
       tweak_source:
         description: 'AppTunnel.dylib source'
         required: false
@@ -68,20 +62,17 @@ jobs:
       - name: Mask sensitive URL and validate inputs
         env:
           IPA_URL: ${{ inputs.ipa_url }}
-          IPA_PATH: ${{ inputs.ipa_path }}
         run: |
           set -euo pipefail
-          if [ -n "$IPA_URL" ]; then
-            echo "::add-mask::$IPA_URL"
-          fi
-          if [ -z "$IPA_URL" ] && [ -z "$IPA_PATH" ]; then
-            echo "::error::Provide either ipa_url or ipa_path."
+          if [ -z "$IPA_URL" ]; then
+            echo "::error::Provide ipa_url."
             exit 1
           fi
-          if [ -n "$IPA_URL" ] && [ -n "$IPA_PATH" ]; then
-            echo "::error::Provide only one of ipa_url or ipa_path."
-            exit 1
-          fi
+          echo "::add-mask::$IPA_URL"
+          case "$IPA_URL" in
+            https://*|http://*) ;;
+            *) echo "::error::ipa_url must be an http(s) URL."; exit 1 ;;
+          esac
 
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -122,20 +113,17 @@ jobs:
         id: ipa
         env:
           IPA_URL: ${{ inputs.ipa_url }}
-          IPA_PATH: ${{ inputs.ipa_path }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p work
-          if [ -n "$IPA_PATH" ]; then
-            [ -f "$IPA_PATH" ] || { echo "::error::IPA file not found at $IPA_PATH"; exit 1; }
-            cp "$IPA_PATH" work/input.ipa
+          if [[ "$IPA_URL" == "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/"* ]]; then
+            curl --fail --location \
+              --header "Accept: application/octet-stream" \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              "$IPA_URL" --output work/input.ipa
           else
-            if [[ "$IPA_URL" == "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/"* ]]; then
-              curl --fail --location                 --header "Accept: application/octet-stream"                 --header "Authorization: Bearer $GH_TOKEN"                 "$IPA_URL" --output work/input.ipa
-            else
-              curl --fail --location "$IPA_URL" --output work/input.ipa
-            fi
+            curl --fail --location "$IPA_URL" --output work/input.ipa
           fi
           file_type="$(file --mime-type -b work/input.ipa)"
           if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
