@@ -65,6 +65,13 @@ jobs:
             -Isrc tests/volume_sequence_test.c src/ATNVolumeSequence.c -o /tmp/volume_sequence_test
           /tmp/volume_sequence_test
 
+      - name: Version compare host tests
+        working-directory: .
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -Isrc tests/version_test.c src/ATNVersion.c -o /tmp/version_test
+          /tmp/version_test
+
   build-dylib:
     name: Build Sideload AppTunnel (dylib & deb)
     runs-on: ubuntu-24.04
