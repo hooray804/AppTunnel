@@ -1,0 +1,201 @@
+name: Inject IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: 'Decrypted IPA direct URL (leave blank if using ipa_path)'
+        required: false
+        type: string
+        default: ''
+      ipa_path:
+        description: 'Path to .ipa in this repo (alternative to ipa_url, e.g. input/app.ipa)'
+        required: false
+        type: string
+        default: ''
+      tweak_source:
+        description: 'AppTunnel.dylib source'
+        required: false
+        type: choice
+        default: 'release'
+        options:
+          - 'release'
+          - 'build'
+      release_tag:
+        description: 'Release tag when tweak_source is release (blank = latest)'
+        required: false
+        type: string
+        default: ''
+      bundle_id:
+        description: 'Custom Bundle ID (blank = keep original)'
+        required: false
+        type: string
+        default: ''
+      app_name:
+        description: 'Custom App Name (blank = keep original)'
+        required: false
+        type: string
+        default: ''
+      remove_extensions:
+        description: 'Remove .appex extensions (for free Apple ID sideloading)'
+        required: false
+        type: boolean
+        default: false
+      fakesign:
+        description: 'Fakesign binaries (for TrollStore / AppSync)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: ${{ inputs.tweak_source == 'build' }}
+    uses: ./.github/workflows/build.yml
+
+  inject:
+    name: Inject AppTunnel into IPA
+    needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Mask sensitive URL and validate inputs
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+          IPA_PATH: ${{ inputs.ipa_path }}
+        run: |
+          set -euo pipefail
+          if [ -n "$IPA_URL" ]; then
+            echo "::add-mask::$IPA_URL"
+          fi
+          if [ -z "$IPA_URL" ] && [ -z "$IPA_PATH" ]; then
+            echo "::error::Provide either ipa_url or ipa_path."
+            exit 1
+          fi
+          if [ -n "$IPA_URL" ] && [ -n "$IPA_PATH" ]; then
+            echo "::error::Provide only one of ipa_url or ipa_path."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install cyan (pyzule-rw)
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/cyan-venv
+          /tmp/cyan-venv/bin/pip install --upgrade pip
+          /tmp/cyan-venv/bin/pip install --force-reinstall https://github.com/asdfzxcvbn/pyzule-rw/archive/main.zip
+
+      - name: Download built AppTunnel.dylib
+        if: ${{ inputs.tweak_source == 'build' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: AppTunnel.dylib
+          path: work
+
+      - name: Download AppTunnel.dylib from Release
+        if: ${{ inputs.tweak_source == 'release' }}
+        id: rel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
+          fi
+          [ -n "$TAG" ] || { echo "::error::No release found. Use tweak_source=build or publish a release first."; exit 1; }
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "AppTunnel.dylib" --dir work --clobber
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare input IPA
+        id: ipa
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+          IPA_PATH: ${{ inputs.ipa_path }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p work
+          if [ -n "$IPA_PATH" ]; then
+            [ -f "$IPA_PATH" ] || { echo "::error::IPA file not found at $IPA_PATH"; exit 1; }
+            cp "$IPA_PATH" work/input.ipa
+          else
+            if [[ "$IPA_URL" == "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/"* ]]; then
+              curl --fail --location                 --header "Accept: application/octet-stream"                 --header "Authorization: Bearer $GH_TOKEN"                 "$IPA_URL" --output work/input.ipa
+            else
+              curl --fail --location "$IPA_URL" --output work/input.ipa
+            fi
+          fi
+          file_type="$(file --mime-type -b work/input.ipa)"
+          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
+            echo "::error::Downloaded file is not a valid IPA/ZIP (detected: $file_type)"
+            exit 1
+          fi
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, plistlib, re, zipfile
+
+          with zipfile.ZipFile("work/input.ipa") as zf:
+              plists = [n for n in zf.namelist() if n.startswith("Payload/") and n.endswith(".app/Info.plist") and n.count("/") == 2]
+              if not plists:
+                  raise SystemExit("Payload/*.app/Info.plist not found in IPA")
+              info = plistlib.loads(zf.read(plists[0]))
+              app_folder = os.path.basename(os.path.dirname(plists[0]))[:-4]
+              raw_name = info.get("CFBundleDisplayName") or info.get("CFBundleName") or app_folder
+              raw_ver = info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "unknown"
+              clean = lambda s: re.sub(r"[^A-Za-z0-9._-]+", "_", str(s)).strip("_") or "App"
+              print(f"app_name={clean(raw_name)}")
+              print(f"app_version={clean(raw_ver)}")
+          PY
+
+      - name: Inject AppTunnel.dylib
+        id: inject
+        env:
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          APP_NAME: ${{ inputs.app_name }}
+          REMOVE_EXT: ${{ inputs.remove_extensions }}
+          FAKESIGN: ${{ inputs.fakesign }}
+          REL_TAG: ${{ steps.rel.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ATN_VER="${REL_TAG#v}"
+          if [ -z "$ATN_VER" ]; then
+            ATN_VER="$(awk '/^Version:/ {print $2}' control)"
+          fi
+          OUT_NAME="${{ steps.ipa.outputs.app_name }}_${{ steps.ipa.outputs.app_version }}_AppTunnel_${ATN_VER}.ipa"
+          ARGS=(
+            -i work/input.ipa
+            -o "work/${OUT_NAME}"
+            -f work/AppTunnel.dylib
+            -c 6
+            --overwrite
+          )
+          [ -n "$BUNDLE_ID" ] && ARGS+=(-b "$BUNDLE_ID")
+          [ -n "$APP_NAME" ] && ARGS+=(-n "$APP_NAME")
+          [ "$REMOVE_EXT" = "true" ] && ARGS+=(-e)
+          [ "$FAKESIGN" = "true" ] && ARGS+=(-s)
+          /tmp/cyan-venv/bin/cyan "${ARGS[@]}"
+
+          unzip -Z1 "work/${OUT_NAME}" | grep -qE '^Payload/[^/]+\.app/Frameworks/AppTunnel\.dylib$' || {
+            echo "::error::AppTunnel.dylib not found in output IPA Frameworks/"
+            exit 1
+          }
+          ls -lh "work/${OUT_NAME}"
+          echo "out_path=work/${OUT_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload patched IPA
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.inject.outputs.out_path }}
+          archive: false
+          if-no-files-found: error
