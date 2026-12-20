@@ -18,10 +18,16 @@ FOUNDATION_EXPORT NSString *const ATNModeHTTP;
 FOUNDATION_EXPORT NSString *const ATNModeHTTPS;
 FOUNDATION_EXPORT NSString *const ATNModeSOCKS5;
 FOUNDATION_EXPORT NSString *const ATNVersionString;
+FOUNDATION_EXPORT NSString *const ATNBuildCommit;
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+// "1.0.0 (abc1234)" when built from git, else "1.0.0".
+NSString *ATNVersionDisplayString(void);
+// Copyright notices and licenses of statically linked third-party code.
+NSString *ATNThirdPartyNoticesText(void);
 
 // Settings (persisted per-app in NSUserDefaults; network mode applies on next launch)
 BOOL ATNSettingEnabled(void);

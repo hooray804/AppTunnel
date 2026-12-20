@@ -28,8 +28,11 @@ typedef NS_ENUM(NSInteger, ATNSection) {
     ATNSectionCompatibility,
     ATNSectionLeakProtection,
     ATNSectionDiagnostics,
+    ATNSectionAbout,
     ATNSectionCount
 };
+
+static NSString *const kATNRepositoryURL = @"https://github.com/hooray804/AppTunnel";
 
 static NSString *ATNModeTitle(NSString *mode) {
     if ([mode isEqualToString:ATNModeHTTP]) return @"HTTP";
@@ -128,7 +131,7 @@ static NSString *ATNFormatBytes(long long b) {
 
 - (void)copyTapped {
     UIPasteboard.generalPasteboard.string = self.reportText;
-    ATNShowToast(@"진단 리포트를 클립보드에 복사했습니다");
+    ATNShowToast(@"클립보드에 복사했습니다");
 }
 
 @end
@@ -749,6 +752,7 @@ static NSString *ATNFormatBytes(long long b) {
         case ATNSectionLeakProtection: return 2;
         case ATNSectionDiagnostics:
             return (ATNIsActiveThisLaunch() && [ATNActiveMode() isEqualToString:ATNModeWireGuard]) ? 4 : 3;
+        case ATNSectionAbout: return 3;
         default: return 0;
     }
 }
@@ -761,6 +765,7 @@ static NSString *ATNFormatBytes(long long b) {
         case ATNSectionCompatibility: return @"범용 호환성 및 접근";
         case ATNSectionLeakProtection: return @"누수 방지";
         case ATNSectionDiagnostics: return @"연결 확인 및 진단";
+        case ATNSectionAbout: return @"정보";
         default: return nil;
     }
 }
@@ -768,10 +773,17 @@ static NSString *ATNFormatBytes(long long b) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
     if (section == ATNSectionCompatibility) {
-        return @"확장 라우팅은 자체 네트워크 엔진(Chromium/Cronet 등)을 쓰는 앱의 연결까지 터널로 보내고 QUIC(UDP)을 TCP로 강제합니다. 유튜브·유튜브 뮤직 재생처럼 API와 미디어가 다른 경로로 나가는 앱에 필요합니다. 패스키, Apple Pay, 푸시 알림 등 시스템 데몬 기능은 자동으로 우회되어 정상 동작합니다. 볼륨 업·다운·업·다운 단축 입력은 언제나 사용할 수 있습니다.";
+        return @"• 확장 라우팅: 유튜브·유튜브 뮤직처럼 자체 네트워크 엔진(Chromium/Cronet)을 쓰는 앱에 필요합니다. QUIC(UDP)은 막아 TCP로 바꿉니다.\n"
+               @"• 엄격 차단: 터널이 준비되지 않았거나 실패하면 연결을 막아 실제 IP가 새지 않게 합니다. 끄면 이때 직접 연결됩니다.\n"
+               @"• 패스키, Apple Pay, 푸시 알림 같은 시스템 기능은 자동으로 터널에서 제외됩니다.";
     }
     if (section == ATNSectionLeakProtection) {
-        return @"WebRTC는 프록시를 거치지 않는 UDP로 실제 IP를 드러내므로, 켜 두면 웹뷰의 WebRTC(화상통화·P2P)와 STUN 포트를 막습니다. 미디어 터널링은 시스템 프로세스가 직접 받는 AVPlayer 영상·음악을 로컬 프록시로 바꿔 터널로 보냅니다(WireGuard 모드). 이 경우 AirPlay로 영상을 다른 기기에 넘기면 재생되지 않을 수 있습니다. 시스템 데몬(푸시, 백그라운드 다운로드 등)과 OS의 DNS 조회는 앱 단위로 터널링할 수 없습니다.";
+        return @"• WebRTC는 프록시를 거치지 않는 UDP로 실제 IP를 드러낼 수 있어 기본으로 막습니다. 웹 화상통화가 필요하면 끄세요.\n"
+               @"• 미디어 터널링을 켜면 AirPlay로 다른 기기에 넘긴 영상은 재생되지 않을 수 있습니다.\n"
+               @"• 푸시 알림, iCloud 같은 시스템 프로세스의 통신은 앱 단위로 터널링할 수 없습니다.";
+    }
+    if (section == ATNSectionAbout) {
+        return @"어느 화면에서든 볼륨 업 → 다운 → 업 → 다운을 누르면 이 설정을 열 수 있습니다.";
     }
     return nil;
 }
@@ -873,15 +885,15 @@ static NSString *ATNFormatBytes(long long b) {
                 cell.accessoryView = self.webViewSwitch;
             } else if (indexPath.row == 1) {
                 cell.textLabel.text = @"로컬 / LAN 주소 예외";
-                cell.detailTextLabel.text = @"localhost · .local 제외 (AirPlay · 로컬 기기 호환)";
+                cell.detailTextLabel.text = @"localhost·.local·사설 IP는 직접 연결 (AirPlay 등)";
                 cell.accessoryView = self.lanBypassSwitch;
             } else if (indexPath.row == 2) {
                 cell.textLabel.text = @"엄격 차단 모드 (Fail-Closed)";
-                cell.detailTextLabel.text = @"터널 실패 시 직접 연결 우회를 차단 (끄면 호환성 우선)";
+                cell.detailTextLabel.text = @"터널이 안 될 때 직접 연결하지 않고 차단";
                 cell.accessoryView = self.strictSwitch;
             } else if (indexPath.row == 3) {
-                cell.textLabel.text = @"확장 라우팅 (앱 자체 네트워크 엔진)";
-                cell.detailTextLabel.text = @"Cronet·소켓·NWConnection 연결도 터널로, QUIC 차단 (WireGuard 모드)";
+                cell.textLabel.text = @"확장 라우팅";
+                cell.detailTextLabel.text = @"앱 자체 네트워크 엔진의 연결도 터널로 (WireGuard 모드)";
                 cell.accessoryView = self.extendedSwitch;
             } else {
                 cell.textLabel.text = @"플로팅 빠른 설정 버튼 표시";
@@ -894,11 +906,11 @@ static NSString *ATNFormatBytes(long long b) {
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             if (indexPath.row == 0) {
                 cell.textLabel.text = @"WebRTC 차단";
-                cell.detailTextLabel.text = @"웹뷰 WebRTC와 STUN/TURN 포트 차단 (실제 IP 노출 방지)";
+                cell.detailTextLabel.text = @"웹뷰의 WebRTC와 STUN 포트를 막아 실제 IP 노출 방지";
                 cell.accessoryView = self.webRTCSwitch;
             } else {
                 cell.textLabel.text = @"미디어(AVPlayer) 터널링";
-                cell.detailTextLabel.text = @"영상·음악 스트림과 HLS 재생목록도 터널로 (WireGuard 모드)";
+                cell.detailTextLabel.text = @"시스템 플레이어가 받는 영상·음악도 터널로 (WireGuard 모드)";
                 cell.accessoryView = self.mediaSwitch;
             }
             break;
@@ -924,8 +936,32 @@ static NSString *ATNFormatBytes(long long b) {
                 cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             } else {
                 cell.textLabel.text = @"터널 소켓 수동 재바인딩";
-                cell.detailTextLabel.text = @"네트워크 전환 후 응답이 없을 때 UDP 소켓을 다시 엽니다";
+                cell.detailTextLabel.text = @"보통 자동으로 복구됩니다. 계속 응답이 없을 때만 사용하세요";
                 cell.textLabel.textColor = UIColor.systemBlueColor;
+            }
+            break;
+        }
+        case ATNSectionAbout: {
+            if (indexPath.row == 0) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+                cell.textLabel.font = [UIFont systemFontOfSize:15.5];
+                cell.textLabel.text = @"버전";
+                cell.detailTextLabel.text = ATNVersionDisplayString();
+                cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+                cell.imageView.image = [UIImage systemImageNamed:@"info.circle"];
+                cell.imageView.tintColor = UIColor.secondaryLabelColor;
+            } else if (indexPath.row == 1) {
+                cell.textLabel.text = @"오픈소스 라이선스";
+                cell.detailTextLabel.text = @"wireguard-go, gVisor, Go 등 포함된 구성 요소의 고지";
+                cell.imageView.image = [UIImage systemImageNamed:@"doc.plaintext"];
+                cell.imageView.tintColor = UIColor.secondaryLabelColor;
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            } else {
+                cell.textLabel.text = @"GitHub 저장소";
+                cell.detailTextLabel.text = @"github.com/hooray804/AppTunnel";
+                cell.imageView.image = [UIImage systemImageNamed:@"chevron.left.forwardslash.chevron.right"];
+                cell.imageView.tintColor = UIColor.secondaryLabelColor;
+                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             }
             break;
         }
@@ -956,6 +992,19 @@ static NSString *ATNFormatBytes(long long b) {
         else if (indexPath.row == 3) {
             ATNRequestRebind(YES);
             ATNShowToast(@"터널 소켓 재바인딩을 요청했습니다");
+        }
+    } else if (indexPath.section == ATNSectionAbout) {
+        if (indexPath.row == 0) {
+            UIPasteboard.generalPasteboard.string = [NSString stringWithFormat:@"AppTunnel %@", ATNVersionDisplayString()];
+            ATNShowToast(@"버전 정보를 복사했습니다");
+        } else if (indexPath.row == 1) {
+            NSString *text = [NSString stringWithFormat:@"AppTunnel %@\n\n%@", ATNVersionDisplayString(), ATNThirdPartyNoticesText()];
+            ATNReportViewController *vc = [[ATNReportViewController alloc] initWithTitle:@"오픈소스 라이선스" text:text];
+            UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+            [self presentViewController:nav animated:YES completion:nil];
+        } else {
+            NSURL *url = [NSURL URLWithString:kATNRepositoryURL];
+            if (url) [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
         }
     }
 }

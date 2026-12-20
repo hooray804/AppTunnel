@@ -21,7 +21,37 @@ NSString *const ATNModeWireGuard = @"wireguard";
 NSString *const ATNModeHTTP = @"http";
 NSString *const ATNModeHTTPS = @"https";
 NSString *const ATNModeSOCKS5 = @"socks5";
-NSString *const ATNVersionString = @"1.0.0";
+// The version comes from the control file via the Makefile (unquoted, then
+// stringified); the fallback only matters for builds outside make.
+#define ATN_STR_(x) #x
+#define ATN_STR(x) ATN_STR_(x)
+#ifdef ATN_VERSION_RAW
+#define ATN_VERSION ATN_STR(ATN_VERSION_RAW)
+#else
+#define ATN_VERSION "1.0.0"
+#endif
+#ifdef ATN_COMMIT_RAW
+#define ATN_COMMIT ATN_STR(ATN_COMMIT_RAW)
+#else
+#define ATN_COMMIT ""
+#endif
+NSString *const ATNVersionString = @ATN_VERSION;
+NSString *const ATNBuildCommit = @ATN_COMMIT;
+
+static const char kATNThirdPartyNotices[] =
+#include "ATNThirdPartyNotices.inc"
+    ;
+
+NSString *ATNThirdPartyNoticesText(void) {
+    return [[NSString alloc] initWithBytesNoCopy:(void *)kATNThirdPartyNotices
+                                          length:sizeof(kATNThirdPartyNotices) - 1
+                                        encoding:NSUTF8StringEncoding
+                                    freeWhenDone:NO] ?: @"";
+}
+
+NSString *ATNVersionDisplayString(void) {
+    return ATNBuildCommit.length ? [NSString stringWithFormat:@"%@ (%@)", ATNVersionString, ATNBuildCommit] : ATNVersionString;
+}
 
 static NSString *const kPrefsKey = @"ATN.Settings.v1";
 static NSString *const kVaultService = @"com.apptunnel.vault";
@@ -1274,7 +1304,7 @@ NSString *ATNBuildDiagnosticsReport(NSDictionary<NSString *, NSString *> *extraC
     NSString *appVer = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"?";
 
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    [lines addObject:[NSString stringWithFormat:@"AppTunnel Diagnostics v%@", ATNVersionString]];
+    [lines addObject:[NSString stringWithFormat:@"AppTunnel Diagnostics v%@", ATNVersionDisplayString()]];
     [lines addObject:[NSString stringWithFormat:@"Host App: %@ (%@) | %@ | %s",
         bundleID, appVer, NSProcessInfo.processInfo.operatingSystemVersionString, u.machine]];
     [lines addObject:[NSString stringWithFormat:@"Enabled: %@ | Active: %@ | Mode: %@",
