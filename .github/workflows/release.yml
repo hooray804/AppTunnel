@@ -1,203 +1,142 @@
-name: Inject IPA
+name: Release AppTunnel
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
-      ipa_url:
-        description: 'Decrypted IPA direct URL'
-        required: true
-        type: string
-      tweak_source:
-        description: 'AppTunnel.dylib source'
-        required: false
-        type: choice
-        default: 'release'
-        options:
-          - 'release'
-          - 'build'
-      release_tag:
-        description: 'Release tag when tweak_source is release (blank = latest)'
+      tag_name:
+        description: 'Release tag (blank = v<Version from control>)'
         required: false
         type: string
         default: ''
-      bundle_id:
-        description: 'Custom Bundle ID (blank = keep original)'
-        required: false
-        type: string
-        default: ''
-      app_name:
-        description: 'Custom App Name (blank = keep original)'
-        required: false
-        type: string
-        default: ''
-      remove_extensions:
-        description: 'Remove .appex extensions (for free Apple ID sideloading)'
+      prerelease:
+        description: 'Mark as prerelease'
         required: false
         type: boolean
         default: false
-      fakesign:
-        description: 'Fakesign binaries (for TrollStore / AppSync)'
+      draft:
+        description: 'Save as draft release'
         required: false
         type: boolean
         default: false
+      release_notes:
+        description: 'Release notes (Markdown, "\n" for a new line). Ignored if .github/release-notes/<tag>.md exists'
+        required: false
+        type: string
+        default: ''
+      generate_notes:
+        description: 'Append GitHub auto-generated notes (changes and contributors)'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
-  contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  contents: write
 
 jobs:
-  build:
-    if: ${{ inputs.tweak_source == 'build' }}
-    uses: ./.github/workflows/build.yml
-
-  inject:
-    name: Inject AppTunnel into IPA
-    needs: build
-    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+  version:
+    name: Check tag against control
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - name: Mask sensitive URL and validate inputs
-        env:
-          IPA_URL: ${{ inputs.ipa_url }}
-        run: |
-          set -euo pipefail
-          if [ -z "$IPA_URL" ]; then
-            echo "::error::Provide ipa_url."
-            exit 1
-          fi
-          echo "::add-mask::$IPA_URL"
-          case "$IPA_URL" in
-            https://*|http://*) ;;
-            *) echo "::error::ipa_url must be an http(s) URL."; exit 1 ;;
-          esac
-
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install cyan (pyzule-rw)
+      - name: Resolve and check tag
+        id: tag
         env:
-          PINNED: ${{ vars.PYZULE_COMMIT }}
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag_name }}
         run: |
           set -euo pipefail
-          # One exact commit: the repository variable PYZULE_COMMIT if set,
-          # else the current main resolved here and recorded in the summary.
-          if [ -n "$PINNED" ]; then
-            REF="$PINNED"
-          else
-            REF="$(git ls-remote https://github.com/asdfzxcvbn/pyzule-rw.git refs/heads/main | cut -f1)"
-          fi
-          if ! printf '%s' "$REF" | grep -Eq '^[0-9a-f]{40}$'; then
-            echo "::error::pyzule-rw commit must be a 40-character SHA, got '$REF'"
-            exit 1
-          fi
-          echo "pyzule-rw: asdfzxcvbn/pyzule-rw@$REF${PINNED:+ (pinned)}" >> "$GITHUB_STEP_SUMMARY"
-          python3 -m venv /tmp/cyan-venv
-          /tmp/cyan-venv/bin/pip install --upgrade pip
-          /tmp/cyan-venv/bin/pip install --force-reinstall "https://github.com/asdfzxcvbn/pyzule-rw/archive/${REF}.zip"
-
-      - name: Download built AppTunnel.dylib
-        if: ${{ inputs.tweak_source == 'build' }}
-        uses: actions/download-artifact@v8
-        with:
-          name: AppTunnel.dylib
-          path: work
-
-      - name: Download AppTunnel.dylib from Release
-        if: ${{ inputs.tweak_source == 'release' }}
-        id: rel
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INPUT_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          mkdir -p work
-          if [ -n "$INPUT_TAG" ]; then
+          VERSION="$(awk '/^Version:/ {print $2}' control)"
+          [ -n "$VERSION" ] || { echo "::error::No Version: in control"; exit 1; }
+          if [ "$EVENT" = "push" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
             TAG="$INPUT_TAG"
           else
-            TAG="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
+            TAG="v${VERSION}"
           fi
-          [ -n "$TAG" ] || { echo "::error::No release found. Use tweak_source=build or publish a release first."; exit 1; }
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "AppTunnel.dylib" --dir work --clobber
+          # The binaries carry the version from control; a tag that says
+          # otherwise would publish e.g. "v1.0.1" assets that report 1.0.0.
+          # Allowed: v<Version> and v<Version>-<suffix> (e.g. v1.0.1-beta1).
+          case "$TAG" in
+            "v${VERSION}"|"v${VERSION}-"*) ;;
+            *)
+              echo "::error::Tag '$TAG' does not match Version '$VERSION' in control. Set 'Version: ${TAG#v}' in control or use tag v${VERSION}."
+              exit 1
+              ;;
+          esac
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Prepare input IPA
-        id: ipa
-        env:
-          IPA_URL: ${{ inputs.ipa_url }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p work
-          if [[ "$IPA_URL" == "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/"* ]]; then
-            curl --fail --location \
-              --header "Accept: application/octet-stream" \
-              --header "Authorization: Bearer $GH_TOKEN" \
-              "$IPA_URL" --output work/input.ipa
-          else
-            curl --fail --location "$IPA_URL" --output work/input.ipa
-          fi
-          file_type="$(file --mime-type -b work/input.ipa)"
-          if [[ "$file_type" != "application/x-ios-app" && "$file_type" != "application/zip" ]]; then
-            echo "::error::Downloaded file is not a valid IPA/ZIP (detected: $file_type)"
-            exit 1
-          fi
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import os, plistlib, re, zipfile
+  build:
+    needs: version
+    uses: ./.github/workflows/build.yml
 
-          with zipfile.ZipFile("work/input.ipa") as zf:
-              plists = [n for n in zf.namelist() if n.startswith("Payload/") and n.endswith(".app/Info.plist") and n.count("/") == 2]
-              if not plists:
-                  raise SystemExit("Payload/*.app/Info.plist not found in IPA")
-              info = plistlib.loads(zf.read(plists[0]))
-              app_folder = os.path.basename(os.path.dirname(plists[0]))[:-4]
-              raw_name = info.get("CFBundleDisplayName") or info.get("CFBundleName") or app_folder
-              raw_ver = info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "unknown"
-              clean = lambda s: re.sub(r"[^A-Za-z0-9._-]+", "_", str(s)).strip("_") or "App"
-              print(f"app_name={clean(raw_name)}")
-              print(f"app_version={clean(raw_ver)}")
-          PY
+  release:
+    name: Publish GitHub Release
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-      - name: Inject AppTunnel.dylib
-        id: inject
-        env:
-          BUNDLE_ID: ${{ inputs.bundle_id }}
-          APP_NAME: ${{ inputs.app_name }}
-          REMOVE_EXT: ${{ inputs.remove_extensions }}
-          FAKESIGN: ${{ inputs.fakesign }}
-          REL_TAG: ${{ steps.rel.outputs.tag }}
-        run: |
-          set -euo pipefail
-          ATN_VER="${REL_TAG#v}"
-          if [ -z "$ATN_VER" ]; then
-            ATN_VER="$(awk '/^Version:/ {print $2}' control)"
-          fi
-          OUT_NAME="${{ steps.ipa.outputs.app_name }}_${{ steps.ipa.outputs.app_version }}_AppTunnel_${ATN_VER}.ipa"
-          ARGS=(
-            -i work/input.ipa
-            -o "work/${OUT_NAME}"
-            -f work/AppTunnel.dylib
-            -c 6
-            --overwrite
-          )
-          [ -n "$BUNDLE_ID" ] && ARGS+=(-b "$BUNDLE_ID")
-          [ -n "$APP_NAME" ] && ARGS+=(-n "$APP_NAME")
-          [ "$REMOVE_EXT" = "true" ] && ARGS+=(-e)
-          [ "$FAKESIGN" = "true" ] && ARGS+=(-s)
-          /tmp/cyan-venv/bin/cyan "${ARGS[@]}"
-
-          unzip -Z1 "work/${OUT_NAME}" | grep -qE '^Payload/[^/]+\.app/Frameworks/AppTunnel\.dylib$' || {
-            echo "::error::AppTunnel.dylib not found in output IPA Frameworks/"
-            exit 1
-          }
-          ls -lh "work/${OUT_NAME}"
-          echo "out_path=work/${OUT_NAME}" >> "$GITHUB_OUTPUT"
-
-      - name: Upload patched IPA
-        uses: actions/upload-artifact@v7
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
         with:
-          path: ${{ steps.inject.outputs.out_path }}
-          archive: false
-          if-no-files-found: error
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare release notes
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          # Notes come from a file committed with the release (good for
+          # longer text, and the only option for tag pushes), else from the
+          # workflow input. The text reaches the shell through env only.
+          NOTES_FILE=".github/release-notes/${TAG}.md"
+          if [ -f "$NOTES_FILE" ]; then
+            cp "$NOTES_FILE" "$RUNNER_TEMP/release-notes.md"
+            echo "Using $NOTES_FILE"
+          else
+            printf '%s\n' "${INPUT_NOTES//\\n/$'\n'}" > "$RUNNER_TEMP/release-notes.md"
+          fi
+          cat "$RUNNER_TEMP/release-notes.md"
+
+      - name: Prepare release assets
+        id: prep
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cp LICENSE release-assets/LICENSE
+          (
+            cd release-assets
+            sha256sum AppTunnel.dylib com.hooray804.apptunnel_*.deb THIRD_PARTY_NOTICES.txt LICENSE > SHA256SUMS.txt
+          )
+          ls -lh release-assets
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Create Release and Upload Assets
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.prep.outputs.tag }}
+          name: AppTunnel ${{ steps.prep.outputs.tag }}
+          draft: ${{ inputs.draft == true }}
+          prerelease: ${{ inputs.prerelease == true }}
+          body_path: ${{ runner.temp }}/release-notes.md
+          generate_release_notes: ${{ github.event_name == 'push' || inputs.generate_notes }}
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/AppTunnel.dylib
+            release-assets/com.hooray804.apptunnel_*.deb
+            release-assets/THIRD_PARTY_NOTICES.txt
+            release-assets/LICENSE
+            release-assets/SHA256SUMS.txt
