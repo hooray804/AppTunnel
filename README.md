@@ -99,6 +99,8 @@ PersistentKeepalive = 25
 - 프로필 목록은 그 앱들이 함께 씁니다(어느 앱에서 만들어도 다른 앱에서 고를 수 있음).
 - **이 앱의 연결 설정**의 `.conf`와 프록시 비밀번호도 그 앱들이 함께 씁니다. 서버 주소·포트·사용자 이름·모드는 앱마다 따로입니다. 앱마다 다른 서버를 쓰려면 프로필을 고르세요.
 
+공유되는 앱은 WireGuard 개인 키와 프록시 비밀번호를 읽을 수 있고 프로필의 서버 주소를 바꿀 수도 있습니다. 같은 인증서나 같은 LiveContainer를 신뢰하지 않는 앱과 함께 쓰지 마세요.
+
 현재 앱이 어느 쪽인지는 프로필 섹션 아래 설명과 진단 리포트의 `keychain app-only / shared`에 나옵니다.
 
 ## 연결 기록 (디버그)
@@ -123,6 +125,7 @@ PersistentKeepalive = 25
 | WKWebView 프록시 적용 | 켜짐 | 인앱 웹뷰와 웹 로그인 창도 같은 터널로 보냅니다 |
 | 로컬 / LAN 주소 예외 | 켜짐 | `localhost`, `.local`, `home.arpa`, 사설 IP(10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7, fe80::/10)는 직접 연결합니다. AirPlay, Chromecast, 로컬 기기용입니다 |
 | 엄격 차단 모드 | 켜짐 | 터널이 준비되지 않았거나 실패하면 직접 연결하지 않고 막습니다. 끄면 이때 실제 IP로 연결될 수 있습니다 |
+| 충돌 시 안전 모드 | 켜짐 | 앱이 시작 직후 연속 두 번 비정상 종료되면 다음 한 번은 확장 라우팅·미디어 터널링·WebRTC 차단·스트림 프록시·웹뷰 인스턴스 훅 없이 시작합니다. 그 실행 동안 이 기능들이 막던 연결은 실제 IP로 나갈 수 있으며, 엄격 차단을 켜 두었다면 그렇다고 알려 줍니다. 끄면 보호는 그대로지만 문제가 계속되면 앱이 계속 종료될 수 있습니다 |
 | 확장 라우팅 | 켜짐 | WireGuard 모드에서 앱 자체 네트워크 엔진(Chromium/Cronet 등)의 소켓과 `NWConnection`도 터널로 보내고, QUIC(UDP/443)은 막아 TCP로 바꿉니다. 유튜브·유튜브 뮤직 같은 앱에 필요합니다 |
 | 플로팅 빠른 설정 버튼 | 꺼짐 | 화면 가장자리에 상태 버튼을 띄웁니다 |
 | WebRTC 차단 | 켜짐 | 웹뷰의 WebRTC와 STUN 포트를 막습니다. 웹 화상통화가 필요하면 끄세요 |
@@ -187,6 +190,7 @@ PersistentKeepalive = 25
 ## 알려진 한계
 
 - **웹뷰용 로컬 프록시에는 인증이 없습니다.** WebKit은 프록시에 인증 정보를 보내지 않아서(SOCKS5는 "인증 없음"만 제안하고, HTTP CONNECT는 `Proxy-Authorization`을 빼고 보냄) `WKWebView`용 로컬 프록시는 인증 없이 열려 있습니다. 앱의 다른 요청이 쓰는 로컬 프록시는 실행마다 새로 만든 임의의 인증 정보로 보호됩니다. 이 포트는 `127.0.0.1`에만 열리지만, 앱이 실행 중일 때 같은 기기의 다른 앱이 포트를 찾아내면 이 터널을 거쳐 접속할 수 있습니다. 여기에는 WireGuard 서버 뒤의 사설망도 포함됩니다. iOS에서는 접속한 쪽이 어느 앱인지 확인할 방법이 없어 막지 않았습니다. 신뢰하지 않는 앱이 설치된 기기에서 사설망이 연결된 WireGuard 서버를 쓴다면, 서버 쪽에서 이 클라이언트가 접근할 수 있는 범위를 제한하세요.
+- **확장 라우팅으로 보내는 앱 자체 소켓의 이름 조회는 터널 밖에서 일어납니다.** Chromium/Cronet 같은 엔진은 시스템 리졸버로 주소를 먼저 얻은 뒤 그 IP로 연결하고, AppTunnel은 그 연결을 터널로 돌립니다. 시스템 리졸버는 앱 밖의 시스템 프로세스라서 그 DNS 조회는 기기의 일반 네트워크로 나갑니다. `NSURLSession`과 웹뷰 요청은 도메인을 그대로 넘기므로 터널 안의 DNS로 조회됩니다. 앱이 공용 DNS 서버(UDP 53번)로 직접 보내는 조회도 막지 않습니다. 막아도 앱이 시스템 리졸버로 넘어갈 뿐 조회가 터널 밖으로 나가는 것은 같고, 자체 리졸버를 쓰는 앱만 이름 조회가 깨지기 때문입니다.
 - 앱 밖의 시스템 프로세스가 처리하는 통신(푸시 알림, iCloud 등)은 터널을 지나지 않습니다. 자세한 내용은 [어떤 트래픽이 터널을 지나나](#어떤-트래픽이-터널을-지나나)를 참고하세요.
 
 ## 개인정보
@@ -231,6 +235,8 @@ cc -std=c11 -fsanitize=address,undefined -Isrc tests/socket_policy_test.c src/AT
 cc -std=c11 -fsanitize=address,undefined -Isrc tests/volume_sequence_test.c src/ATNVolumeSequence.c -o /tmp/vs && /tmp/vs
 cc -std=c11 -fsanitize=address,undefined -Isrc tests/version_test.c src/ATNVersion.c -o /tmp/vt && /tmp/vt
 ```
+
+CI는 Theos와 pyzule-rw(`Inject IPA`)를 실행할 때마다 정확한 커밋 하나로 고정해 받고, 그 커밋을 실행 요약(Summary)에 남깁니다. 저장소 변수(`Settings → Secrets and variables → Actions → Variables`)에 `THEOS_COMMIT`, `PYZULE_COMMIT`(40자리 커밋 SHA)을 넣으면 그 커밋만 씁니다. 넣지 않으면 그때의 `master`/`main`을 씁니다. Theos 설치 스크립트가 받는 툴체인과 SDK는 그 스크립트가 정한 최신판입니다.
 
 Go 의존성을 바꿨다면 `engine/`에서 `go run ./tools/notices`로 `THIRD_PARTY_NOTICES.txt`를 다시 만드세요. CI가 최신 여부를 검사합니다.
 
