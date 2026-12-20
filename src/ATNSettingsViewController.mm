@@ -173,6 +173,19 @@ static NSString *ATNFormatBytes(long long b) {
 @property(nonatomic) BOOL busy;
 @end
 
+// The switches are kept for the life of the screen and put into a new cell
+// on every reload. A reload that animates (reloadSections/reloadRows) keeps
+// the old cell alive meanwhile; both cells' accessory managers then took
+// the switch back from each other on every layout pass, and the main
+// thread looped until the watchdog killed the app. The old cell gives the
+// switch up first.
+static void ATNSetSharedAccessory(UITableViewCell *cell, UIView *view) {
+    UIView *owner = view.superview;
+    while (owner && ![owner isKindOfClass:UITableViewCell.class]) owner = owner.superview;
+    if (owner && owner != cell) ((UITableViewCell *)owner).accessoryView = nil;
+    cell.accessoryView = view;
+}
+
 @implementation ATNSettingsViewController
 
 - (instancetype)init {
@@ -891,6 +904,18 @@ static NSString *ATNFormatBytes(long long b) {
     }] resume];
 }
 
+// Only the row whose text changes; the section also holds the debug switch.
+- (void)reloadDiagnosticsRow:(NSString *)row {
+    NSArray<NSString *> *rows = [self diagnosticsRows];
+    NSUInteger i = [rows indexOfObject:row];
+    if (i == NSNotFound || [self.tableView numberOfRowsInSection:ATNSectionDiagnostics] != (NSInteger)rows.count) {
+        [self.tableView reloadData];
+        return;
+    }
+    [self.tableView reloadRowsAtIndexPaths:@[[NSIndexPath indexPathForRow:(NSInteger)i inSection:ATNSectionDiagnostics]]
+                          withRowAnimation:UITableViewRowAnimationNone];
+}
+
 - (void)runCountryCheck {
     if (self.busy) return;
     if (!ATNIsActiveThisLaunch()) {
@@ -899,7 +924,7 @@ static NSString *ATNFormatBytes(long long b) {
     }
     self.busy = YES;
     self.countrySummary = @"조회 중…";
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:ATNSectionDiagnostics] withRowAnimation:UITableViewRowAnimationNone];
+    [self reloadDiagnosticsRow:@"country"];
 
     __weak ATNSettingsViewController *weakSelf = self;
     [self fetchURL:@"https://www.cloudflare.com/cdn-cgi/trace" range:nil completion:^(NSHTTPURLResponse *r, NSData *d, NSError *e, NSTimeInterval sec) {
@@ -934,7 +959,7 @@ static NSString *ATNFormatBytes(long long b) {
     }
     self.busy = YES;
     self.diagSummary = @"진단 중…";
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:ATNSectionDiagnostics] withRowAnimation:UITableViewRowAnimationNone];
+    [self reloadDiagnosticsRow:@"diag"];
 
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     __weak ATNSettingsViewController *weakSelf = self;
@@ -1073,7 +1098,7 @@ static NSString *ATNFormatBytes(long long b) {
             if (indexPath.row == 0) {
                 cell.textLabel.text = @"앱 전용 VPN · 프록시 사용";
                 cell.detailTextLabel.text = @"변경 후 앱을 재시작하면 적용됩니다";
-                cell.accessoryView = self.enabledSwitch;
+                ATNSetSharedAccessory(cell, self.enabledSwitch);
             } else {
                 self.modeControl.translatesAutoresizingMaskIntoConstraints = NO;
                 [cell.contentView addSubview:self.modeControl];
@@ -1179,27 +1204,27 @@ static NSString *ATNFormatBytes(long long b) {
             if (indexPath.row == 0) {
                 cell.textLabel.text = @"WKWebView 프록시 적용";
                 cell.detailTextLabel.text = @"인앱 웹뷰·OAuth 로그인도 동일 터널로 라우팅";
-                cell.accessoryView = self.webViewSwitch;
+                ATNSetSharedAccessory(cell, self.webViewSwitch);
             } else if (indexPath.row == 1) {
                 cell.textLabel.text = @"로컬 / LAN 주소 예외";
                 cell.detailTextLabel.text = @"localhost·.local·사설 IP는 직접 연결 (AirPlay 등)";
-                cell.accessoryView = self.lanBypassSwitch;
+                ATNSetSharedAccessory(cell, self.lanBypassSwitch);
             } else if (indexPath.row == 2) {
                 cell.textLabel.text = @"엄격 차단 모드 (Fail-Closed)";
                 cell.detailTextLabel.text = @"터널이 안 될 때 직접 연결하지 않고 차단";
-                cell.accessoryView = self.strictSwitch;
+                ATNSetSharedAccessory(cell, self.strictSwitch);
             } else if (indexPath.row == 3) {
                 cell.textLabel.text = @"충돌 시 안전 모드";
                 cell.detailTextLabel.text = @"연속 비정상 종료 후 한 번은 추가 기능 없이 시작";
-                cell.accessoryView = self.safeModeSwitch;
+                ATNSetSharedAccessory(cell, self.safeModeSwitch);
             } else if (indexPath.row == 4) {
                 cell.textLabel.text = @"확장 라우팅";
                 cell.detailTextLabel.text = @"앱 자체 네트워크 엔진의 연결도 터널로 (WireGuard 모드)";
-                cell.accessoryView = self.extendedSwitch;
+                ATNSetSharedAccessory(cell, self.extendedSwitch);
             } else {
                 cell.textLabel.text = @"플로팅 빠른 설정 버튼 표시";
                 cell.detailTextLabel.text = @"화면 가장자리에 드래그 가능한 상태 아이콘 표시";
-                cell.accessoryView = self.floatingSwitch;
+                ATNSetSharedAccessory(cell, self.floatingSwitch);
             }
             break;
         }
@@ -1208,11 +1233,11 @@ static NSString *ATNFormatBytes(long long b) {
             if (indexPath.row == 0) {
                 cell.textLabel.text = @"WebRTC 차단";
                 cell.detailTextLabel.text = @"웹뷰의 WebRTC와 STUN 포트를 막아 실제 IP 노출 방지";
-                cell.accessoryView = self.webRTCSwitch;
+                ATNSetSharedAccessory(cell, self.webRTCSwitch);
             } else {
                 cell.textLabel.text = @"미디어(AVPlayer) 터널링";
                 cell.detailTextLabel.text = @"시스템 플레이어가 받는 영상·음악도 터널로 (WireGuard 모드)";
-                cell.accessoryView = self.mediaSwitch;
+                ATNSetSharedAccessory(cell, self.mediaSwitch);
             }
             break;
         }
@@ -1244,7 +1269,7 @@ static NSString *ATNFormatBytes(long long b) {
                 cell.selectionStyle = UITableViewCellSelectionStyleNone;
                 cell.textLabel.text = @"연결 기록 (디버그)";
                 cell.detailTextLabel.text = ATNDebugLogActive() ? @"이번 실행에서 기록 중" : @"앱이 접속하는 주소를 기록합니다";
-                cell.accessoryView = self.debugSwitch;
+                ATNSetSharedAccessory(cell, self.debugSwitch);
             } else if ([row isEqualToString:@"debugView"]) {
                 cell.textLabel.text = @"연결 기록 보기";
                 cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu개 항목 · 최신순", (unsigned long)ATNDebugLogCount()];
@@ -1270,7 +1295,7 @@ static NSString *ATNFormatBytes(long long b) {
                 cell.selectionStyle = UITableViewCellSelectionStyleNone;
                 cell.textLabel.text = @"자동 업데이트 확인";
                 cell.detailTextLabel.text = @"하루 한 번 새 버전이 있는지 확인";
-                cell.accessoryView = self.updateSwitch;
+                ATNSetSharedAccessory(cell, self.updateSwitch);
             } else if (indexPath.row == 2) {
                 BOOL available = ATNUpdateAvailable();
                 cell.textLabel.text = available ? [NSString stringWithFormat:@"새 버전 %@ 받기", ATNUpdateLatestVersion()] : @"지금 업데이트 확인";
