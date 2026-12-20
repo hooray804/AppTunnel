@@ -1,70 +1,219 @@
 # AppTunnel
 
-모든 iOS 17+ 앱에 주입할 수 있는 **사이드로드 전용 범용 WireGuard / 프록시 터널 트윅** (`AppTunnel.dylib`)입니다.  
-탈옥 프레임워크(`CydiaSubstrate`, `MobileSubstrate`, `ElleKit` 등)에 전혀 의존하지 않으며, 순수 Objective-C 런타임과 iOS 17+ `Network.framework` 프록시 API, 그리고 사용자 공간 WireGuard(`wireguard-go` + `gVisor netstack`) 엔진으로 처음부터 새로 작성되었습니다.
+**특정 앱 하나의 트래픽만 WireGuard 또는 프록시로 보내는 사이드로드용 iOS 트윅**입니다.
 
-## 주요 특징
+`AppTunnel.dylib`을 복호화된 IPA에 주입하면, 시스템 VPN을 켜지 않아도 그 앱 안에서 WireGuard 터널(사용자 공간 `wireguard-go` + gVisor netstack)이나 외부 SOCKS5 / HTTP / HTTPS 프록시가 동작합니다. 기기의 다른 앱과 시스템 트래픽은 그대로 두고, 주입한 앱만 다른 지역이나 다른 네트워크를 거치게 할 때 씁니다.
 
-- **순수 사이드로드 전용 (`@rpath/AppTunnel.dylib`)**: 탈옥 없이 복호화된 IPA에 주입해 Sideloadly, ESign, Feather, SideStore, AltStore, LiveContainer, TrollStore 등에서 바로 사용할 수 있습니다.
-- **내장 WireGuard 엔진 + 외부 프록시 지원**:
-  - `.conf` 프로필을 앱 내부 사용자 공간에서 직접 구동하고, 로컬 인증 프록시(SOCKS5 / HTTP CONNECT)로 앱 트래픽을 라우팅합니다.
-  - 외부 SOCKS5 / HTTP / HTTPS 프록시 서버 직접 연결도 지원합니다.
-- **범용 호환성 설계**:
-  - `NSURLSessionConfiguration` / `NSURLSession` 스위즐링과 `WKWebView` / `WKWebsiteDataStore` 동적 후킹(`WebKit` 강제 링크 없음)을 함께 지원해 인앱 웹뷰/OAuth 로그인까지 터널링합니다. WebKit 네트워크 프로세스는 프록시 인증 정보를 보내지 않으므로 WireGuard 모드에서는 웹뷰 전용 로컬 리스너를 사용합니다.
-  - **누수 방지**(기본 켬): 웹뷰 WebRTC를 차단해(UDP STUN으로 실제 IP가 드러나는 경로) 실제 IP 노출을 막고, 시스템 미디어 프로세스가 직접 받는 AVPlayer 스트림(HLS 재생목록·세그먼트·키 포함)은 로컬 미디어 프록시를 거쳐 터널로 보냅니다(WireGuard 모드). NSStream/CFStream 소켓 스트림에는 SOCKS5 프록시를 설정합니다.
-  - **확장 라우팅**(기본 켬, WireGuard 모드): Cronet/Chromium 등 자체 네트워크 엔진이 여는 BSD 소켓(`connect`)을 앱 자체 바이너리 범위에서만 재바인딩해 터널로 보내고, QUIC(UDP/443)은 막아 TCP로 강제합니다. `NWConnection`은 Network.framework 기본 privacy context 프록시로 처리합니다. 시스템 라이브러리와 AppTunnel 자신은 건드리지 않습니다.
-  - **터널 DNS 리졸버**: 터널 안의 DNS 서버로 직접 질의하며, TTL 기반 캐시(긍정 30초~10분, NXDOMAIN 최대 2분), 동일 이름 동시 질의 병합, 0.7초부터 시작하는 빠른 재전송과 서버 교대, 잘린 응답의 TCP 폴백, A 응답 직후 AAAA 대기 중단을 지원합니다. 여러 주소가 나오면 1.5초 간격으로 엇갈려 연결을 시도합니다.
-  - **자동 복구 워치독**: 죽은 로컬 리스너를 다시 열고, 연결 시도에 WireGuard 응답이 10초간 전혀 없거나 세션이 만료된 채 송신만 계속되면 UDP 소켓을 자동으로 재바인딩합니다.
-  - `localhost`, `.local`, `127.0.0.1`, `::1`, `home.arpa` 등 LAN/로컬 도메인을 자동 우회해 AirPlay, Chromecast, 로컬 OAuth 콜백과 충돌하지 않습니다.
-  - **엄격 차단 모드(Fail-Closed)**와 **호환성 모드(Best-Effort)**를 설정에서 전환할 수 있습니다.
-  - `.appex` 확장 프로세스는 자동 건너뛰며, 시스템 데몬(패스키, Apple Pay, StoreKit, CloudKit, APNs, 외부 앱 실행 `openURL:`)에 간섭하지 않습니다.
-- **보안 저장소**: WireGuard `.conf` 원문과 프록시 인증 정보는 `NSUserDefaults`가 아닌 iOS Keychain(`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`)에 암호화 저장되며, 각 앱의 번들 ID 기준으로 격리됩니다.
-- **범용 인앱 설정 UI**:
-  - **볼륨 업 → 다운 → 업 → 다운**: 어떤 앱 화면에서든 볼륨 버튼을 순서대로 눌러 설정 대시보드를 즉시 호출할 수 있습니다.
-  - **플로팅 상태 버튼 (선택)**: 화면 가장자리에 자동 흡착되는 드래그형 상태 칩을 켜고 끌 수 있습니다.
-  - 파일 앱에서 `.conf` 가져오기, 클립보드 붙여넣기, 터널 DNS/외부 IP 실시간 진단 모달을 제공합니다.
+- 탈옥이 필요 없습니다. CydiaSubstrate, ElleKit 같은 후킹 프레임워크에도 의존하지 않습니다.
+- 앱마다 설정이 따로 저장됩니다. 같은 dylib을 여러 앱에 넣어도 서로 다른 프로필을 쓸 수 있습니다.
+- 설정은 앱 안에서 **볼륨 업 → 다운 → 업 → 다운**을 누르면 열립니다.
 
-## 설치 및 주입 방법
+> AppTunnel은 WireGuard 프로젝트와 관련이 없으며 공식 WireGuard 앱도 아닙니다. 서버나 VPN 서비스를 제공하지 않으므로 WireGuard 서버 또는 프록시 서버가 따로 있어야 합니다. 앱과 서비스의 이용약관 및 현지 법규를 지키는 것은 사용자의 책임입니다.
 
-1. GitHub Actions(`Build AppTunnel`) 아티팩트에서 `AppTunnel.dylib`을 다운로드합니다.
-2. 복호화된 대상 앱 `.ipa`에 아래 도구 중 하나로 `AppTunnel.dylib`을 주입하고 서명합니다.
-   - **Sideloadly**: `Advanced Options` → `Inject dylibs/frameworks`에 `AppTunnel.dylib` 추가
-   - **ESign / Feather**: 앱 서명 화면의 `라이브러리(Dylib) 추가`에서 `AppTunnel.dylib` 선택
-   - **LiveContainer**: 대상 앱의 `Tweaks` 폴더에 `AppTunnel.dylib` 복사
-3. 앱을 실행한 뒤 기기의 **볼륨 업 → 다운 → 업 → 다운** 버튼을 순서대로 눌러 AppTunnel 설정을 엽니다.
-4. WireGuard `.conf` 파일을 불러오거나 외부 프록시 정보를 입력하고 **터널 활성화**를 켠 뒤 앱을 완전히 종료했다가 다시 실행합니다.
+---
+
+## 요구 사항
+
+| 항목 | 내용 |
+| --- | --- |
+| iOS | 17.0 이상, `arm64` 기기 (iOS 17 미만에서는 자동으로 꺼짐) |
+| 대상 앱 | 복호화된 `.ipa` |
+| 주입 도구 | Sideloadly, ESign, Feather, LiveContainer, TrollStore 등 dylib 주입을 지원하는 도구 |
+| 서버 | WireGuard `.conf` 프로필, 또는 SOCKS5 / HTTP / HTTPS 프록시 서버 |
+
+## 설치
+
+### 1. 파일 받기
+
+GitHub의 Releases(배포된 경우) 또는 Actions의 `Build AppTunnel` 실행 결과에서 받습니다.
+
+| 파일 | 용도 |
+| --- | --- |
+| `AppTunnel.dylib` | IPA에 주입하는 본체 |
+| `com.hooray804.apptunnel_<버전>_iphoneos-arm64.deb` | rootless 탈옥 환경용 패키지. UIKit을 쓰는 모든 앱에 로드되며, 앱마다 직접 켜기 전까지는 볼륨 단축 입력만 기다리고 네트워크에는 손대지 않습니다 |
+| `THIRD_PARTY_NOTICES.txt` | 포함된 오픈소스 구성 요소의 라이선스 고지 |
+
+### 2. IPA에 주입하고 서명하기
+
+- **Sideloadly**: `Advanced Options` → `Inject dylibs/frameworks`에 `AppTunnel.dylib` 추가
+- **ESign / Feather**: 서명 화면의 `라이브러리(Dylib) 추가`에서 `AppTunnel.dylib` 선택
+- **LiveContainer**: 대상 앱의 `Tweaks` 폴더에 `AppTunnel.dylib` 복사
+
+설치 이름이 `@rpath/AppTunnel.dylib`이므로 도구가 `Frameworks` 폴더에 넣고 로드 명령을 추가하면 됩니다.
+
+### 3. 처음 설정하기
+
+1. 앱을 실행하고 **볼륨 업 → 다운 → 업 → 다운**을 차례로 누릅니다(각 입력 사이 1초 정도 이내).
+2. 방식을 고릅니다.
+   - **WireGuard**: `.conf 파일에서 가져오기` 또는 `클립보드에서 붙여넣기`로 프로필을 넣습니다. 가져오면 자동으로 켜집니다.
+   - **HTTP / HTTPS / SOCKS5**: 서버 주소, 포트, (필요하면) 사용자 이름과 비밀번호를 입력하고 `프록시 설정 저장`을 누릅니다.
+3. `앱 전용 VPN · 프록시 사용`을 켭니다.
+4. 상단 배너의 `앱 종료`를 누르고 앱을 다시 실행합니다. 네트워크 설정은 **다음 실행부터** 적용됩니다.
+5. `출구 IP · 국가 확인`으로 터널을 거치는지 확인합니다.
+
+## WireGuard 프로필
+
+표준 WireGuard `.conf` 형식을 그대로 씁니다(UTF-8 또는 BOM이 있는 UTF-16, 최대 64KB).
+
+```ini
+[Interface]
+PrivateKey = <클라이언트 개인 키>
+Address = 10.0.0.2/32, fd00::2/128
+DNS = 1.1.1.1
+MTU = 1280
+
+[Peer]
+PublicKey = <서버 공개 키>
+PresharedKey = <선택>
+Endpoint = vpn.example.com:51820
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
+```
+
+| 키 | 지원 | 비고 |
+| --- | --- | --- |
+| `PrivateKey`, `Address`, `PublicKey`, `Endpoint` | 필수 | `Endpoint`는 IP 또는 호스트 이름 |
+| `DNS` | 선택 | 없으면 `1.1.1.1`. 이 서버로 **터널 안에서** 이름을 조회합니다 |
+| `MTU` | 선택 | 1280~65535, 기본 1280 |
+| `PresharedKey`, `PersistentKeepalive` | 선택 | |
+| `AllowedIPs` | 선택 | 기본 경로(`0.0.0.0/0` 또는 `::/0`)를 포함해야 합니다. 앱 전체를 보내는 방식이라 분할 경로는 지원하지 않습니다 |
+| `PreUp`, `PostUp`, `PreDown`, `PostDown` | 거부 | 셸 명령은 실행하지 않습니다 |
+| `[Peer]` 여러 개 | 거부 | 피어는 하나만 지원합니다 |
+
+프로필 원문과 프록시 비밀번호는 iOS 키체인(`AfterFirstUnlockThisDeviceOnly`)에 앱별로 저장되며, 백업이나 다른 기기로 옮겨지지 않습니다.
+
+## 설정 항목
+
+| 항목 | 기본값 | 설명 |
+| --- | --- | --- |
+| 앱 전용 VPN · 프록시 사용 | 꺼짐 | 이 앱에서 AppTunnel을 켭니다 |
+| WKWebView 프록시 적용 | 켜짐 | 인앱 웹뷰와 웹 로그인 창도 같은 터널로 보냅니다 |
+| 로컬 / LAN 주소 예외 | 켜짐 | `localhost`, `.local`, `home.arpa`, 사설 IP(10/8, 172.16/12, 192.168/16, 169.254/16, fc00::/7, fe80::/10)는 직접 연결합니다. AirPlay, Chromecast, 로컬 기기용입니다 |
+| 엄격 차단 모드 | 켜짐 | 터널이 준비되지 않았거나 실패하면 직접 연결하지 않고 막습니다. 끄면 이때 실제 IP로 연결될 수 있습니다 |
+| 확장 라우팅 | 켜짐 | WireGuard 모드에서 앱 자체 네트워크 엔진(Chromium/Cronet 등)의 소켓과 `NWConnection`도 터널로 보내고, QUIC(UDP/443)은 막아 TCP로 바꿉니다. 유튜브·유튜브 뮤직 같은 앱에 필요합니다 |
+| 플로팅 빠른 설정 버튼 | 꺼짐 | 화면 가장자리에 상태 버튼을 띄웁니다 |
+| WebRTC 차단 | 켜짐 | 웹뷰의 WebRTC와 STUN 포트를 막습니다. 웹 화상통화가 필요하면 끄세요 |
+| 미디어(AVPlayer) 터널링 | 켜짐 | WireGuard 모드에서 시스템 플레이어가 받는 영상·음악(HLS 포함)도 터널로 보냅니다. 켜 두면 AirPlay로 넘긴 영상이 재생되지 않을 수 있습니다 |
+
+플로팅 버튼을 뺀 모든 항목은 앱을 다시 실행해야 적용됩니다.
+
+## 어떤 트래픽이 터널을 지나나
+
+| 경로 | WireGuard 모드 | 외부 프록시 모드 |
+| --- | --- | --- |
+| `NSURLSession` (대부분의 앱 API 통신) | 터널 | 프록시 |
+| `WKWebView` 인앱 웹뷰 | 터널 | 프록시 |
+| `AVPlayer` 영상·음악 스트림 | 터널 (미디어 터널링) | 직접 연결 |
+| Chromium/Cronet 등 앱 자체 소켓, `NWConnection` | 터널 (확장 라우팅) | `NWConnection`은 프록시, 소켓은 직접 연결 |
+| `NSStream` / `CFStream` 소켓 스트림 | 터널 (SOCKS5) | SOCKS5 서버일 때 프록시 |
+| 웹뷰 WebRTC (UDP) | 차단 (WebRTC 차단) | 차단 (WebRTC 차단) |
+| QUIC / HTTP3 (UDP) | 차단, 앱이 TCP로 다시 연결 | `NSURLSession`은 TCP로 고정, 앱 자체 소켓은 직접 연결 |
+| 로컬 / LAN 주소 | 직접 연결 (LAN 예외) | 직접 연결 (LAN 예외) |
+
+다음은 앱 밖의 시스템 프로세스가 처리하므로 **앱 단위로 터널링할 수 없습니다**: 푸시 알림(APNs), 패스키·Apple Pay·StoreKit·iCloud 같은 시스템 서비스, 다른 앱 열기. AppTunnel은 이런 기능에 간섭하지 않으며 앱 확장(`.appex`) 프로세스에서는 동작하지 않습니다.
+
+## 안정성 기능
+
+- **자동 복구**: iOS가 백그라운드에서 회수한 로컬 소켓을 앱이 다시 활성화될 때 즉시 다시 엽니다. 연결 시도에 WireGuard 응답이 10초간 전혀 없거나 세션이 만료된 채 송신만 계속되면 WireGuard UDP 소켓도 자동으로 재바인딩합니다.
+- **터널 DNS 리졸버**: 프로필의 DNS 서버로 터널 안에서 직접 조회합니다. TTL 기반 캐시(정상 30초~10분, 없는 도메인 최대 2분), 같은 이름 동시 조회 합치기, 0.7초부터 재전송, 잘린 응답의 TCP 재조회를 지원합니다. 주소가 여러 개면 1.5초 간격으로 겹쳐 연결을 시도합니다.
+- **안전 모드**: AppTunnel이 켜진 상태에서 앱이 연속 두 번 시작 직후 종료되면, 다음 실행은 확장 라우팅·미디어 터널링·웹뷰 연동 없이 시작하고 화면에 알립니다. 정상 실행 후 자동으로 해제됩니다.
+- **다른 트윅과의 공존**: 이미 같은 함수를 후킹한 트윅이 있으면 그 위에 연결하고, 재귀 호출을 막습니다.
+
+## 진단과 문제 해결
+
+설정 화면의 `연결 진단 실행`은 터널 DNS와 HTTPS 연결을 확인하고, `상세 진단 리포트 보기`는 아래 같은 리포트를 보여줍니다(복사 가능). 문제를 제보할 때 리포트를 함께 붙여 주세요.
+
+| 리포트 줄 | 의미 |
+| --- | --- |
+| `WireGuard: handshake Ns ago` | 마지막 핸드셰이크 이후 시간. 트래픽이 있을 때 2~3분을 넘기면 서버와 통신이 안 되는 상태입니다 |
+| `Proxy: ... failed / dnsErr` | 실패한 연결 수와 그중 이름 조회 실패 수 |
+| `DNS: ... not found / failed` | `not found`는 DNS 서버가 "없는 도메인"이라고 답한 경우(광고 차단 DNS가 막은 도메인 포함), `failed`는 시간 초과 등 실제 조회 실패입니다 |
+| `Watchdog: healed / relistens / rebinds` | 자동 복구 횟수 |
+| `SafeMode: yes` | 안전 모드로 시작함 |
+
+**자주 묻는 문제**
+
+- **설정이 열리지 않아요**: 앱 화면이 떠 있는 상태에서 볼륨 버튼을 1초 정도 간격 안에 업·다운·업·다운 누르세요. 다른 오디오 앱이 볼륨을 독점 중이면 인식이 늦을 수 있습니다. 플로팅 버튼을 켜 두면 더 쉽게 열 수 있습니다.
+- **켰는데 IP가 그대로예요**: 설정 변경 후 앱을 완전히 종료하고 다시 실행했는지 확인하세요.
+- **`dnsErr`가 많아요**: `DNS:` 줄의 `failed`가 0이면 터널 문제가 아닙니다. 프로필의 DNS 서버가 광고·추적 도메인을 차단하면 이렇게 보이며, 페이지가 정상이면 무시해도 됩니다.
+- **영상이 재생되지 않아요**: `확장 라우팅`과 `미디어 터널링`이 켜져 있는지 확인하세요. AirPlay 재생만 안 된다면 미디어 터널링을 꺼야 합니다.
+- **한동안 쓰다 보면 연결이 끊겨요**: 대부분 자동 복구되지만, 계속 안 되면 `터널 소켓 수동 재바인딩`을 누르고 리포트를 제보해 주세요.
+
+## 개인정보
+
+- AppTunnel은 분석·추적 코드를 포함하지 않으며 개발자에게 어떤 데이터도 보내지 않습니다.
+- 사용자가 진단 버튼을 누를 때만 터널을 통해 `www.cloudflare.com/cdn-cgi/trace`(출구 IP·국가)와 `www.google.com/generate_204`(HTTPS 연결 확인)에 접속합니다.
+- 앱과 엔진 사이의 로컬 프록시는 `127.0.0.1`에만 열리며, 실행할 때마다 새로 만든 임의의 인증 정보로 보호됩니다.
+
+## 직접 빌드하기
+
+필요한 것: [Theos](https://theos.dev)(rootless), iOS SDK, `engine/go.mod`에 적힌 버전의 Go.
+
+```bash
+# 1) Go 엔진을 iOS arm64 정적 라이브러리로 빌드 (macOS에서는 Xcode SDK를 자동으로 찾음)
+bash engine/build-engine.sh
+# Linux에서는 IOS_SDK=<SDK 경로> CLANG=<Theos clang 경로>를 지정
+
+# 2) dylib과 deb 패키지 빌드
+make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+```
+
+버전은 `control` 파일의 `Version:` 한 곳에서 관리되며 설정 화면과 진단 리포트에 커밋 해시와 함께 표시됩니다.
+
+테스트:
+
+```bash
+cd engine
+go vet ./... && go test -race ./...     # 실제 WireGuard 두 개를 이어 붙인 종단 간 테스트 포함
+cd ..
+cc -std=c11 -fsanitize=address,undefined -Isrc tests/socket_policy_test.c src/ATNSocketPolicy.c -lpthread -o /tmp/sp && /tmp/sp
+cc -std=c11 -fsanitize=address,undefined -Isrc tests/volume_sequence_test.c src/ATNVolumeSequence.c -o /tmp/vs && /tmp/vs
+```
+
+Go 의존성을 바꿨다면 `engine/`에서 `go run ./tools/notices`로 `THIRD_PARTY_NOTICES.txt`를 다시 만드세요. CI가 최신 여부를 검사합니다.
 
 ## 프로젝트 구조
 
 ```text
 AppTunnel/
-├── engine/                     # Go 사용자 공간 WireGuard + 인증 프록시 엔진
-│   ├── config.go               # WireGuard .conf 파서/검증기 및 UAPI 생성기
-│   ├── socks5.go               # RFC 1928/1929 인증 SOCKS5 핸들러
-│   ├── httpconnect.go          # HTTP/1.1 Basic 인증 CONNECT 핸들러
-│   ├── tunnel.go               # wireguard-go + gVisor netstack 터널 코어
-│   ├── redirect.go / aux.go    # 투명 소켓 리다이렉트 · WebKit 전용 리스너
-│   ├── media.go                # AVPlayer용 로컬 미디어 프록시 (HLS 재작성)
-│   ├── resolver.go / dialer.go # 캐시·재전송 DNS 리졸버, 다중 주소 엇갈림 연결
-│   ├── capi.go                 # C ABI 브리지 (c-archive)
-│   ├── tunnel_test.go          # 엔진 단위 테스트
-│   └── build-engine.sh         # iOS arm64 정적 라이브러리 빌드 스크립트
-├── src/                        # Objective-C++ 런타임 후킹 및 한국어 설정 UI
-│   ├── ATNEngineBridge.h       # Go C ABI 헤더
-│   ├── ATNCore.h / .mm         # 런타임 스위즐링, Keychain, 네트워크 경로 감시
-│   ├── ATNSocketHooks.h/.mm    # 앱 이미지 한정 connect/sendto 심볼 재바인딩
-│   ├── ATNSocketPolicy.h/.c    # 소켓 리다이렉트·UDP 차단 정책 (tests/에서 호스트 테스트)
-│   ├── ATNTriggerManager.h/.mm # 3손가락 제스처 및 플로팅 버튼 관리
-│   └── ATNSettingsViewController.h/.mm  # 설정 대시보드 및 진단 UI
-├── Makefile                    # 순수 Theos library.mk 빌드 설정
-└── .github/workflows/build.yml # Ubuntu 24.04 크로스 빌드 및 검증 CI
+├── engine/                       # Go 엔진 (사용자 공간 WireGuard + 로컬 프록시)
+│   ├── config.go                 # .conf 파서·검증, UAPI 생성
+│   ├── tunnel.go                 # wireguard-go + gVisor netstack 터널, 워치독
+│   ├── resolver.go / dialer.go   # 터널 DNS 리졸버, 다중 주소 연결
+│   ├── socks5.go / httpconnect.go# 인증 SOCKS5 / HTTP CONNECT 프록시
+│   ├── redirect.go / aux.go      # 소켓 투명 리다이렉트, WebKit 전용 리스너
+│   ├── media.go                  # AVPlayer용 로컬 미디어 프록시 (HLS 재작성)
+│   ├── capi.go                   # C ABI (c-archive)
+│   ├── tools/notices/            # THIRD_PARTY_NOTICES 생성기
+│   ├── *_test.go                 # 단위·종단 간 테스트
+│   └── build-engine.sh           # iOS arm64 정적 라이브러리 빌드
+├── src/                          # Objective-C++ 트윅
+│   ├── ATNCore.h / .mm           # 런타임 후킹, 키체인, 상태·진단
+│   ├── ATNSocketHooks.h / .mm    # 앱 이미지 한정 소켓 함수 재바인딩
+│   ├── ATNSocketPolicy.h / .c    # 소켓 리다이렉트·UDP 차단 정책
+│   ├── ATNTriggerManager.h / .mm # 볼륨 버튼 단축 입력, 플로팅 버튼
+│   ├── ATNVolumeSequence.h / .c  # 볼륨 입력 상태 기계
+│   ├── ATNSettingsViewController.h / .mm  # 설정·진단 UI
+│   └── ATNThirdPartyNotices.inc  # 앱 안에 표시하는 라이선스 고지 (생성 파일)
+├── tests/                        # C 호스트 테스트
+├── control / Makefile            # 패키지 정보(버전), Theos 빌드
+├── THIRD_PARTY_NOTICES.txt       # 오픈소스 라이선스 고지 (생성 파일)
+└── .github/workflows/build.yml   # 테스트·빌드·검증 CI
 ```
-
-## 요구 사항
-
-- iOS 17.0 이상 (`arm64`)
-- 사이드로드 환경 (탈옥 불필요)
 
 ## 라이선스
 
-MIT License
+AppTunnel은 [MIT License](LICENSE)로 배포됩니다.
+
+배포되는 `AppTunnel.dylib`에는 다음 오픈소스 구성 요소가 정적으로 포함되어 있으며, 각 라이선스 전문과 저작권 고지는 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)와 앱 안의 `설정 → 정보 → 오픈소스 라이선스`에서 볼 수 있습니다.
+
+| 구성 요소 | 라이선스 |
+| --- | --- |
+| [wireguard-go](https://git.zx2c4.com/wireguard-go) | MIT |
+| [gVisor](https://github.com/google/gvisor) (netstack) | Apache-2.0 |
+| [google/btree](https://github.com/google/btree) | Apache-2.0 |
+| Go 표준 라이브러리·런타임, `golang.org/x/crypto`, `net`, `sys`, `time` | BSD-3-Clause |
+
+dylib이나 deb를 다시 배포할 때는 `LICENSE`와 `THIRD_PARTY_NOTICES.txt`를 함께 제공해야 합니다.
+
+"WireGuard"와 WireGuard 로고는 Jason A. Donenfeld의 등록 상표입니다. 그 밖의 앱·서비스 이름은 각 소유자의 상표이며, 호환성 설명을 위해서만 언급합니다.
