@@ -1,0 +1,82 @@
+name: Release AppTunnel
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag (blank = v<Version from control>)'
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: 'Mark as prerelease'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: 'Save as draft release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare release assets
+        id: prep
+        env:
+          INPUT_TAG: ${{ inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          VERSION="$(awk '/^Version:/ {print $2}' control)"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${{ github.ref_name }}"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v${VERSION}"
+          fi
+          cp LICENSE release-assets/LICENSE
+          (
+            cd release-assets
+            sha256sum AppTunnel.dylib com.hooray804.apptunnel_*.deb THIRD_PARTY_NOTICES.txt LICENSE > SHA256SUMS.txt
+          )
+          ls -lh release-assets
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Create Release and Upload Assets
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.prep.outputs.tag }}
+          name: AppTunnel ${{ steps.prep.outputs.tag }}
+          draft: ${{ inputs.draft == true }}
+          prerelease: ${{ inputs.prerelease == true }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/AppTunnel.dylib
+            release-assets/com.hooray804.apptunnel_*.deb
+            release-assets/THIRD_PARTY_NOTICES.txt
+            release-assets/LICENSE
+            release-assets/SHA256SUMS.txt
