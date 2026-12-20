@@ -102,7 +102,7 @@ func TestResolverNegativeCache(t *testing.T) {
 	if d.queries.Load() != 1 {
 		t.Fatalf("NXDOMAIN not cached: %d queries", d.queries.Load())
 	}
-	if r.notFound.Load() != 1 || r.failures.Load() != 0 {
+	if r.notFound.Load() != 3 || r.failures.Load() != 0 {
 		t.Fatalf("counters: notFound=%d failures=%d", r.notFound.Load(), r.failures.Load())
 	}
 }

@@ -44,8 +44,8 @@ type dnsResolver struct {
 
 	lookups  atomic.Int64
 	hits     atomic.Int64
-	notFound atomic.Int64
-	failures atomic.Int64
+	notFound atomic.Int64 // NXDOMAIN/NODATA answers returned (cached included)
+	failures atomic.Int64 // timeouts and server failures
 }
 
 type dnsCacheEntry struct {
@@ -145,6 +145,9 @@ func (r *dnsResolver) lookup(ctx context.Context, host string) ([]netip.Addr, er
 		r.mu.Unlock()
 		r.hits.Add(1)
 		if e.nx {
+			// Counted per answer, cached or not, so the diagnostics'
+			// not-found total matches the proxy's DNS error count.
+			r.notFound.Add(1)
 			return nil, dnsNotFoundError(host)
 		}
 		return e.addrs, nil
