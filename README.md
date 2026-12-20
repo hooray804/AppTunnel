@@ -11,6 +11,7 @@
   - 외부 SOCKS5 / HTTP / HTTPS 프록시 서버 직접 연결도 지원합니다.
 - **범용 호환성 설계**:
   - `NSURLSessionConfiguration` / `NSURLSession` 스위즐링과 `WKWebView` / `WKWebsiteDataStore` 동적 후킹(`WebKit` 강제 링크 없음)을 함께 지원해 인앱 웹뷰/OAuth 로그인까지 터널링합니다. WebKit 네트워크 프로세스는 프록시 인증 정보를 보내지 않으므로 WireGuard 모드에서는 웹뷰 전용 로컬 리스너를 사용합니다.
+  - **누수 방지**(기본 켬): 웹뷰 WebRTC를 차단해(UDP STUN으로 실제 IP가 드러나는 경로) 실제 IP 노출을 막고, 시스템 미디어 프로세스가 직접 받는 AVPlayer 스트림(HLS 재생목록·세그먼트·키 포함)은 로컬 미디어 프록시를 거쳐 터널로 보냅니다(WireGuard 모드). NSStream/CFStream 소켓 스트림에는 SOCKS5 프록시를 설정합니다.
   - **확장 라우팅**(기본 켬, WireGuard 모드): Cronet/Chromium 등 자체 네트워크 엔진이 여는 BSD 소켓(`connect`)을 앱 자체 바이너리 범위에서만 재바인딩해 터널로 보내고, QUIC(UDP/443)은 막아 TCP로 강제합니다. `NWConnection`은 Network.framework 기본 privacy context 프록시로 처리합니다. 시스템 라이브러리와 AppTunnel 자신은 건드리지 않습니다.
   - `localhost`, `.local`, `127.0.0.1`, `::1`, `home.arpa` 등 LAN/로컬 도메인을 자동 우회해 AirPlay, Chromecast, 로컬 OAuth 콜백과 충돌하지 않습니다.
   - **엄격 차단 모드(Fail-Closed)**와 **호환성 모드(Best-Effort)**를 설정에서 전환할 수 있습니다.
@@ -41,6 +42,7 @@ AppTunnel/
 │   ├── httpconnect.go          # HTTP/1.1 Basic 인증 CONNECT 핸들러
 │   ├── tunnel.go               # wireguard-go + gVisor netstack 터널 코어
 │   ├── redirect.go / aux.go    # 투명 소켓 리다이렉트 · WebKit 전용 리스너
+│   ├── media.go                # AVPlayer용 로컬 미디어 프록시 (HLS 재작성)
 │   ├── capi.go                 # C ABI 브리지 (c-archive)
 │   ├── tunnel_test.go          # 엔진 단위 테스트
 │   └── build-engine.sh         # iOS arm64 정적 라이브러리 빌드 스크립트

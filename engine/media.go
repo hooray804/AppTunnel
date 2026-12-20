@@ -269,10 +269,12 @@ func (mp *mediaProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out.Header.Del(h)
 	}
 	out.Header.Del("Host")
-	playlistGuess := strings.HasSuffix(strings.ToLower(target.Path), ".m3u8")
-	if playlistGuess {
-		out.Header.Del("Accept-Encoding") // the playlist is rewritten as text
-		out.Header.Del("Range")
+	// Always ask for identity encoding: a playlist served at a URL without
+	// .m3u8 could otherwise come back compressed, escape rewriting and let
+	// its segments load from the real IP. Media segments are not compressed.
+	out.Header.Del("Accept-Encoding")
+	if strings.HasSuffix(strings.ToLower(target.Path), ".m3u8") {
+		out.Header.Del("Range") // the playlist is rewritten as a whole
 	}
 	if entry.cookie != "" && out.Header.Get("Cookie") == "" {
 		out.Header.Set("Cookie", entry.cookie)

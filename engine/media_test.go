@@ -65,11 +65,12 @@ func TestParseMediaPath(t *testing.T) {
 
 // End to end: player -> loopback media proxy -> "tunnel" dialer -> origin.
 func TestMediaProxyEndToEnd(t *testing.T) {
-	var gotCookie, gotRange string
+	var gotCookie, gotRange, gotEncoding string
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/hls/master.m3u8":
 			gotCookie = r.Header.Get("Cookie")
+			gotEncoding = r.Header.Get("Accept-Encoding")
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv/index.m3u8\n")
 		case "/hls/v/index.m3u8":
@@ -123,9 +124,12 @@ func TestMediaProxyEndToEnd(t *testing.T) {
 		return resp, string(b)
 	}
 
-	resp, body := get(localMaster, nil)
+	resp, body := get(localMaster, map[string]string{"Accept-Encoding": "gzip"})
 	if resp.StatusCode != 200 || gotCookie != "session=s3cr3t" {
 		t.Fatalf("master: status %d cookie %q", resp.StatusCode, gotCookie)
+	}
+	if gotEncoding != "" {
+		t.Fatalf("Accept-Encoding forwarded to origin: %q", gotEncoding)
 	}
 	variant := strings.TrimSpace(strings.Split(body, "\n")[2])
 	prefix := "http://127.0.0.1:" + strconv.Itoa(port) + "/m/" + id + "/"
