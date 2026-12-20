@@ -30,7 +30,7 @@ NSString *const ATNModeSOCKS5 = @"socks5";
 #ifdef ATN_VERSION_RAW
 #define ATN_VERSION ATN_STR(ATN_VERSION_RAW)
 #else
-#define ATN_VERSION "1.2.0"
+#define ATN_VERSION "1.2.1"
 #endif
 #ifdef ATN_COMMIT_RAW
 #define ATN_COMMIT ATN_STR(ATN_COMMIT_RAW)
