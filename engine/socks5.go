@@ -58,6 +58,14 @@ func socksReplyCode(err error) byte {
 // handleSOCKS5 serves one SOCKS5 CONNECT. With requireAuth=false (the
 // WebKit-only listener) the "no authentication" method is accepted, because
 // WebKit's network process never sends proxy credentials.
+// connSrcFor names the listener a proxy request came through, for the log.
+func connSrcFor(requireAuth bool) string {
+	if requireAuth {
+		return connSrcApp
+	}
+	return connSrcWebView
+}
+
 func (t *Tunnel) handleSOCKS5(client net.Conn, br *bufio.Reader, requireAuth bool) {
 	var hdr [2]byte
 	if _, err := io.ReadFull(br, hdr[:]); err != nil || hdr[0] != 0x05 {
@@ -84,7 +92,7 @@ func (t *Tunnel) handleSOCKS5(client net.Conn, br *bufio.Reader, requireAuth boo
 		if _, err := client.Write([]byte{0x05, 0x00}); err != nil {
 			return
 		}
-		t.handleSOCKS5Request(client, br)
+		t.handleSOCKS5Request(client, br, connSrcFor(requireAuth))
 		return
 	case !hasUserPass:
 		t.stats.authFail.Add(1)
@@ -121,11 +129,11 @@ func (t *Tunnel) handleSOCKS5(client net.Conn, br *bufio.Reader, requireAuth boo
 	if _, err := client.Write([]byte{0x01, 0x00}); err != nil {
 		return
 	}
-	t.handleSOCKS5Request(client, br)
+	t.handleSOCKS5Request(client, br, connSrcFor(requireAuth))
 }
 
 // handleSOCKS5Request handles the CONNECT request after method negotiation.
-func (t *Tunnel) handleSOCKS5Request(client net.Conn, br *bufio.Reader) {
+func (t *Tunnel) handleSOCKS5Request(client net.Conn, br *bufio.Reader, src string) {
 	var req [4]byte
 	if _, err := io.ReadFull(br, req[:]); err != nil || req[0] != 0x05 {
 		t.stats.badReq.Add(1)
@@ -185,14 +193,15 @@ func (t *Tunnel) handleSOCKS5Request(client net.Conn, br *bufio.Reader) {
 	}
 
 	t.stats.socksConns.Add(1)
-	upstream, err := t.dialTunnel(host, port)
+	upstream, lh, err := t.dialLogged(src, host, port)
 	if err != nil {
 		_, _ = client.Write(socksReply(socksReplyCode(err)))
 		return
 	}
 	if _, err := client.Write(socksReply(socksRepSuccess)); err != nil {
 		upstream.Close()
+		lh.finish(err)
 		return
 	}
-	t.relay(client, br, upstream)
+	t.relay(client, br, upstream, lh, port)
 }

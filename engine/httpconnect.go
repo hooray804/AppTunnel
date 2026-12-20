@@ -109,7 +109,7 @@ func (t *Tunnel) handleHTTPConnect(client net.Conn, br *bufio.Reader, requireAut
 	}
 
 	t.stats.httpConns.Add(1)
-	upstream, err := t.dialTunnel(host, port)
+	upstream, lh, err := t.dialLogged(connSrcFor(requireAuth), host, port)
 	if err != nil {
 		status := "502 Bad Gateway"
 		if isTimeoutErr(err) {
@@ -120,7 +120,8 @@ func (t *Tunnel) handleHTTPConnect(client net.Conn, br *bufio.Reader, requireAut
 	}
 	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		upstream.Close()
+		lh.finish(err)
 		return
 	}
-	t.relay(client, br, upstream)
+	t.relay(client, br, upstream, lh, port)
 }

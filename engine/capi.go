@@ -272,6 +272,31 @@ func ATN_EnsureListeners() {
 	auxHealthCheck()
 }
 
+// ATN_SetConnLog turns the in-memory connection log on or off.
+//
+//export ATN_SetConnLog
+func ATN_SetConnLog(enabled C.int) {
+	connLogger.setEnabled(enabled != 0)
+}
+
+// ATN_GetConnLog returns {"entries": [...], "last": seq, "count": n} with
+// the entries whose seq is greater than after: 0 for everything still in
+// the ring, the maximum value for none (just the count).
+//
+//export ATN_GetConnLog
+func ATN_GetConnLog(after C.ulonglong) *C.char {
+	entries, last := connLogger.since(uint64(after))
+	if entries == nil {
+		entries = []connLogEntry{}
+	}
+	return marshalCJSON(map[string]any{"entries": entries, "last": last, "count": connLogger.size()})
+}
+
+//export ATN_ClearConnLog
+func ATN_ClearConnLog() {
+	connLogger.clear()
+}
+
 //export ATN_FreeString
 func ATN_FreeString(ptr *C.char) {
 	C.free(unsafe.Pointer(ptr))

@@ -280,8 +280,22 @@ func (mp *mediaProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out.Header.Set("Cookie", entry.cookie)
 	}
 
+	dstPort, _ := strconv.Atoi(target.Port())
+	if dstPort == 0 {
+		dstPort = 80
+		if target.Scheme == "https" {
+			dstPort = 443
+		}
+	}
+	lh := connLogger.begin(connSrcMedia, target.Hostname(), dstPort)
+	lh.setDetail("", r.Method+" "+target.String(), 0)
+	var mediaErr error
+	defer func() { lh.finish(mediaErr) }()
+
 	resp, err := mp.client(tun).Do(out)
+	lh.dialed(nil)
 	if err != nil {
+		mediaErr = err
 		status := http.StatusBadGateway
 		if isTimeoutErr(err) {
 			status = http.StatusGatewayTimeout
@@ -290,6 +304,8 @@ func (mp *mediaProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+	lh.setDetail("", "", resp.StatusCode)
+	_, downCtr := lh.counters()
 
 	final := target
 	if resp.Request != nil && resp.Request.URL != nil {
@@ -314,6 +330,9 @@ func (mp *mediaProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodHead {
 			_, _ = w.Write(rewritten)
 		}
+		if downCtr != nil {
+			downCtr.Add(int64(len(body)))
+		}
 		tun.stats.mediaReqs.Add(1)
 		return
 	}
@@ -326,7 +345,7 @@ func (mp *mediaProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	bp := relayBufPool.Get().(*[]byte)
 	defer relayBufPool.Put(bp)
-	_, _ = io.CopyBuffer(byteCounterWriter{dst: writerOnly{w}, ctr: &tun.stats.rxBytes}, readerOnly{resp.Body}, *bp)
+	_, _ = io.CopyBuffer(byteCounterWriter{dst: writerOnly{w}, ctr: &tun.stats.rxBytes, local: downCtr}, readerOnly{resp.Body}, *bp)
 }
 
 type writerOnly struct{ io.Writer }

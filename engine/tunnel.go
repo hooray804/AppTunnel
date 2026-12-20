@@ -502,7 +502,7 @@ func (t *Tunnel) serveWebKitClient(c net.Conn) {
 func (t *Tunnel) serveRedirect(c net.Conn, dst netip.AddrPort) {
 	t.stats.redirConns.Add(1)
 	t.serveTracked(c, func(c net.Conn) {
-		upstream, err := t.dialTunnel(dst.Addr().String(), int(dst.Port()))
+		upstream, lh, err := t.dialLogged(connSrcSocket, dst.Addr().String(), int(dst.Port()))
 		if err != nil {
 			resetClose(c)
 			return
@@ -513,7 +513,7 @@ func (t *Tunnel) serveRedirect(c net.Conn, dst netip.AddrPort) {
 			br.Reset(nil)
 			readerPool.Put(br)
 		}()
-		t.relay(c, br, upstream)
+		t.relay(c, br, upstream, lh, int(dst.Port()))
 	})
 }
 
@@ -567,15 +567,32 @@ func (t *Tunnel) dialTunnel(host string, port int) (net.Conn, error) {
 	return c, nil
 }
 
+// dialLogged is dialTunnel plus a connection-log entry (nil handle when the
+// log is off).
+func (t *Tunnel) dialLogged(src, host string, port int) (net.Conn, *connLogHandle, error) {
+	lh := connLogger.begin(src, host, port)
+	c, err := t.dialTunnel(host, port)
+	lh.dialed(err)
+	return c, lh, err
+}
+
 type byteCounterWriter struct {
-	dst io.Writer
-	ctr *atomic.Int64
+	dst   io.Writer
+	ctr   *atomic.Int64
+	local *atomic.Int64 // per-connection count for the log, or nil
+	sniff *sniffer      // inspects the first client bytes, or nil
 }
 
 func (w byteCounterWriter) Write(p []byte) (int, error) {
+	if w.sniff != nil {
+		w.sniff.feed(p)
+	}
 	n, err := w.dst.Write(p)
 	if n > 0 {
 		w.ctr.Add(int64(n))
+		if w.local != nil {
+			w.local.Add(int64(n))
+		}
 	}
 	return n, err
 }
@@ -584,13 +601,19 @@ func (w byteCounterWriter) Write(p []byte) (int, error) {
 // pooled buffer instead of allocating its own 32 KiB per connection.
 type readerOnly struct{ io.Reader }
 
-func (t *Tunnel) relay(client net.Conn, clientReader *bufio.Reader, upstream net.Conn) {
+// relay copies both ways until either side closes. lh (may be nil) gets
+// the connection's byte counts and, from the first client bytes, its TLS
+// server name or plain-HTTP URL; port is the destination port.
+func (t *Tunnel) relay(client net.Conn, clientReader *bufio.Reader, upstream net.Conn, lh *connLogHandle, port int) {
 	if !t.trackConn(upstream) {
 		_ = upstream.Close()
+		lh.finish(errors.New("tunnel closing"))
 		return
 	}
 	defer t.untrackConn(upstream)
 	defer upstream.Close()
+	defer lh.finish(nil)
+	upCtr, downCtr := lh.counters()
 
 	_ = client.SetDeadline(time.Time{})
 	t.stats.activeConns.Add(1)
@@ -600,7 +623,7 @@ func (t *Tunnel) relay(client net.Conn, clientReader *bufio.Reader, upstream net
 	go func() {
 		bp := relayBufPool.Get().(*[]byte)
 		defer relayBufPool.Put(bp)
-		up := byteCounterWriter{dst: upstream, ctr: &t.stats.txBytes}
+		up := byteCounterWriter{dst: upstream, ctr: &t.stats.txBytes, local: upCtr, sniff: newSniffer(lh, port)}
 		var err error
 		// Flush bytes the client pipelined behind its handshake, then read
 		// straight from the socket (bufio.Reader.WriteTo would bypass bp).
@@ -621,7 +644,7 @@ func (t *Tunnel) relay(client net.Conn, clientReader *bufio.Reader, upstream net
 	}()
 
 	downBP := relayBufPool.Get().(*[]byte)
-	_, _ = io.CopyBuffer(byteCounterWriter{dst: client, ctr: &t.stats.rxBytes}, readerOnly{upstream}, *downBP)
+	_, _ = io.CopyBuffer(byteCounterWriter{dst: client, ctr: &t.stats.rxBytes, local: downCtr}, readerOnly{upstream}, *downBP)
 	relayBufPool.Put(downBP)
 
 	if cw, ok := client.(interface{ CloseWrite() error }); ok {
