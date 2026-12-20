@@ -8,6 +8,8 @@
 #import "ATNTriggerManager.h"
 #import "ATNVersion.h"
 
+#import <UIKit/UIKit.h>
+
 NSString *const ATNReleasesURL = @"https://github.com/hooray804/AppTunnel/releases/latest";
 
 static NSString *const kControlURL = @"https://raw.githubusercontent.com/hooray804/AppTunnel/refs/heads/main/control";
@@ -91,6 +93,56 @@ void ATNCheckForUpdate(void (^completion)(NSString *latest, NSString *error)) {
     });
 }
 
+static BOOL gAutoScheduled = NO; // main thread only
+
+static BOOL CheckDue(void) {
+    NSDictionary *st = LoadState();
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    return now - [st[@"checkedAt"] doubleValue] >= kCheckInterval &&
+           now - [st[@"attemptAt"] doubleValue] >= kRetryInterval;
+}
+
+// Only through a working tunnel or proxy: before the tunnel is up the
+// request would sit on the local proxy until it timed out, and if the
+// tunnel failed with strict mode off it would go out directly. Skipping
+// records no attempt, so the next activation tries again.
+static BOOL TunnelReady(void) {
+    ATNTunnelState st = ATNCurrentState();
+    return st == ATNTunnelStateRunning || st == ATNTunnelStateExternalProxy;
+}
+
+static BOOL AppIsActive(void) {
+    return UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
+}
+
+// Announces a newer version once, and only while the app is on screen; a
+// version found while it was in the background is announced at the next
+// activation.
+static void AnnounceIfNeeded(void) {
+    NSString *latest = ATNUpdateLatestVersion();
+    if (!latest || !ATNUpdateAvailable() || !AppIsActive()) return;
+    if ([LoadState()[@"notified"] isEqual:latest]) return;
+    SaveState(@{@"notified": latest});
+    ATNShowToast([NSString stringWithFormat:@"AppTunnel %@ 업데이트가 있습니다 · 설정 > 정보", latest]);
+}
+
+static void AutoCheckOnActivation(void) {
+    if (!ATNSettingUpdateCheck()) return;
+    AnnounceIfNeeded();
+    if (gAutoScheduled || gChecking || !CheckDue()) return;
+    gAutoScheduled = YES; // one pending check however often the app is activated
+    // A few seconds later: the app's own launch requests come first.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        gAutoScheduled = NO;
+        if (!ATNSettingUpdateCheck() || gChecking || !CheckDue() || !TunnelReady() || !AppIsActive()) return;
+        ATNCheckForUpdate(^(NSString *latest, NSString *error) {
+            (void)latest;
+            (void)error;
+            AnnounceIfNeeded();
+        });
+    });
+}
+
 void ATNUpdateInstallAutoCheck(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -99,21 +151,7 @@ void ATNUpdateInstallAutoCheck(void) {
                                                          queue:NSOperationQueue.mainQueue
                                                     usingBlock:^(NSNotification *n) {
             (void)n;
-            if (!ATNSettingUpdateCheck() || gChecking) return;
-            NSDictionary *st = LoadState();
-            NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-            if (now - [st[@"checkedAt"] doubleValue] < kCheckInterval) return;
-            if (now - [st[@"attemptAt"] doubleValue] < kRetryInterval) return;
-            // Let the tunnel come up first; the app's own launch requests matter more.
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                ATNCheckForUpdate(^(NSString *latest, NSString *error) {
-                    (void)error;
-                    if (!latest || !ATNUpdateAvailable()) return;
-                    if ([LoadState()[@"notified"] isEqual:latest]) return; // once per version
-                    SaveState(@{@"notified": latest});
-                    ATNShowToast([NSString stringWithFormat:@"AppTunnel %@ 업데이트가 있습니다 · 설정 > 정보", latest]);
-                });
-            });
+            AutoCheckOnActivation();
         }];
     });
 }
