@@ -3,13 +3,32 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 )
+
+// dialRegistered binds a free loopback source port, lets register record it
+// and connects to dstPort, retrying if the port was taken in between.
+func dialRegistered(t *testing.T, dstPort int, register func(srcPort int)) (net.Conn, error) {
+	t.Helper()
+	var lastErr error
+	for attempt := 0; attempt < 8; attempt++ {
+		src := freeLoopbackPort(t)
+		register(src)
+		c, err := dialFrom(t, src, dstPort)
+		if err == nil || !errors.Is(err, syscall.EADDRINUSE) {
+			return c, err
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
 
 func freeLoopbackPort(t *testing.T) int {
 	t.Helper()
@@ -60,11 +79,11 @@ func TestRedirectRelaysToRegisteredDestination(t *testing.T) {
 	tun, _ := newTestTunnel(t)
 	svc, redir, _ := newTestRedirect(t, tun)
 
-	src := freeLoopbackPort(t)
-	k := redirectKey{port: uint16(src)}
-	svc.table.register(k, netip.MustParseAddrPort("127.0.0.1:"+strconv.Itoa(echoPort)))
-
-	c, err := dialFrom(t, src, redir.port)
+	var k redirectKey
+	c, err := dialRegistered(t, redir.port, func(src int) {
+		k = redirectKey{port: uint16(src)}
+		svc.table.register(k, netip.MustParseAddrPort("127.0.0.1:"+strconv.Itoa(echoPort)))
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +108,10 @@ func TestRedirectRelaysToRegisteredDestination(t *testing.T) {
 
 	_ = c.Close()
 	deadline := time.Now().Add(3 * time.Second)
-	for svc.table.size() != 0 {
+	for {
+		if _, ok := svc.table.lookup(k); !ok {
+			break
+		}
 		if time.Now().After(deadline) {
 			t.Fatal("redirect entry not released after close")
 		}
@@ -113,9 +135,9 @@ func TestRedirectRejectsUnregisteredSource(t *testing.T) {
 
 func TestRedirectFailsClosedWithoutTunnel(t *testing.T) {
 	svc, redir, _ := newTestRedirect(t, nil)
-	src := freeLoopbackPort(t)
-	svc.table.register(redirectKey{port: uint16(src)}, netip.MustParseAddrPort("192.0.2.1:443"))
-	c, err := dialFrom(t, src, redir.port)
+	c, err := dialRegistered(t, redir.port, func(src int) {
+		svc.table.register(redirectKey{port: uint16(src)}, netip.MustParseAddrPort("192.0.2.1:443"))
+	})
 	if err != nil {
 		return
 	}

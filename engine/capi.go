@@ -177,9 +177,9 @@ func ATN_ResolveDNS(host *C.char) *C.char {
 // runs. Returns 0 if every given socket was adopted.
 //
 //export ATN_StartAux
-func ATN_StartAux(redirectFD4, redirectFD6, webkitFD C.int) C.int {
+func ATN_StartAux(redirectFD4, redirectFD6, webkitFD, mediaFD C.int) C.int {
 	rc := C.int(0)
-	for kind, fd := range []C.int{redirectFD4, redirectFD6, webkitFD} {
+	for kind, fd := range []C.int{redirectFD4, redirectFD6, webkitFD, mediaFD} {
 		if fd < 0 {
 			continue
 		}
@@ -194,7 +194,7 @@ func ATN_StartAux(redirectFD4, redirectFD6, webkitFD C.int) C.int {
 }
 
 // ATN_AuxPort returns the port of an aux listener (0 = redirect IPv4,
-// 1 = redirect IPv6, 2 = WebKit), or 0 if it is not running.
+// 1 = redirect IPv6, 2 = WebKit, 3 = media), or 0 if it is not running.
 //
 //export ATN_AuxPort
 func ATN_AuxPort(kind C.int) C.int {
@@ -233,6 +233,39 @@ func ATN_LookupRedirect(v6 C.int, localPort C.int, outAddr unsafe.Pointer, outLe
 	*outLen = C.int(len(b))
 	*outPort = C.int(dst.Port())
 	return 0
+}
+
+// ATN_RegisterMedia maps a remote AVURLAsset URL to the loopback media proxy
+// and returns the URL to load instead (free with ATN_FreeString), or NULL.
+// cookie is an optional Cookie header for the origin.
+//
+//export ATN_RegisterMedia
+func ATN_RegisterMedia(rawURL, cookie *C.char) *C.char {
+	if rawURL == nil {
+		return nil
+	}
+	c := ""
+	if cookie != nil {
+		c = C.GoString(cookie)
+	}
+	local, err := registerMedia(C.GoString(rawURL), c)
+	if err != nil {
+		return nil
+	}
+	return C.CString(local)
+}
+
+// ATN_EnsureListeners synchronously re-binds any loopback listener that died
+// while the app was suspended. Cheap (a loopback probe per listener) and
+// meant to run on the main thread when the app returns to the foreground,
+// before its own code issues requests.
+//
+//export ATN_EnsureListeners
+func ATN_EnsureListeners() {
+	if t := runningTun.Load(); t != nil {
+		t.checkListener()
+	}
+	auxHealthCheck()
 }
 
 //export ATN_FreeString

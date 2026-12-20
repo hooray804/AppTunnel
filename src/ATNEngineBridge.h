@@ -13,10 +13,15 @@ char *ATN_ResolveDNS(char *host);
 void ATN_FreeString(char *ptr);
 
 // Launch-lifetime loopback listeners (transparent socket redirect, WebKit).
-int ATN_StartAux(int redirectFD4, int redirectFD6, int webkitFD);
+int ATN_StartAux(int redirectFD4, int redirectFD6, int webkitFD, int mediaFD);
 int ATN_AuxPort(int kind);
 int ATN_RegisterRedirect(int v6, int localPort, void *addr, int addrLen, int dstPort);
 int ATN_LookupRedirect(int v6, int localPort, void *outAddr, int *outLen, int *outPort);
+
+// AVFoundation media routing (loopback HTTP proxy). Free with ATN_FreeString.
+char *ATN_RegisterMedia(char *url, char *cookie);
+// Re-binds loopback listeners reclaimed during suspension (call on foreground).
+void ATN_EnsureListeners(void);
 
 #ifdef __cplusplus
 }

@@ -50,6 +50,7 @@ type tunnelStats struct {
 	redirConns  atomic.Int64
 	webConns    atomic.Int64
 	healed      atomic.Int64
+	mediaReqs   atomic.Int64
 }
 
 type Tunnel struct {
@@ -212,7 +213,7 @@ func listenerLooksDead(err error) bool {
 
 // probeLoopback dials a loopback listener and reports whether it is dead.
 func probeLoopback(network, host string, port int) bool {
-	c, err := net.DialTimeout(network, net.JoinHostPort(host, strconv.Itoa(port)), 500*time.Millisecond)
+	c, err := net.DialTimeout(network, net.JoinHostPort(host, strconv.Itoa(port)), 250*time.Millisecond)
 	if err != nil {
 		return listenerLooksDead(err)
 	}
@@ -606,6 +607,7 @@ func (t *Tunnel) Status() map[string]any {
 		"redirect":  t.stats.redirConns.Load(),
 		"webkit":    t.stats.webConns.Load(),
 		"healed":    t.stats.healed.Load(),
+		"media":     t.stats.mediaReqs.Load(),
 	}
 
 	if ipc, err := t.dev.IpcGet(); err == nil {

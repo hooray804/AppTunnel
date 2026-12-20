@@ -29,7 +29,8 @@ elif command -v llvm-ranlib >/dev/null 2>&1; then
 fi
 
 for sym in ATN_ValidateConfig ATN_StartTunnel ATN_GetStatus ATN_Rebind ATN_ResolveDNS ATN_FreeString \
-           ATN_StartAux ATN_AuxPort ATN_RegisterRedirect ATN_LookupRedirect; do
+           ATN_StartAux ATN_AuxPort ATN_RegisterRedirect ATN_LookupRedirect \
+           ATN_RegisterMedia ATN_EnsureListeners; do
   grep -q "${sym}" build/libapptunnel_engine.h || { echo "missing exported symbol: ${sym}" >&2; exit 1; }
 done
 

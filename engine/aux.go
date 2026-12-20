@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,11 +33,12 @@ const (
 	auxRedirect4 = 0
 	auxRedirect6 = 1
 	auxWebKit    = 2
+	auxMedia     = 3
 )
 
 var (
 	auxMu      sync.Mutex
-	auxServers [3]*auxServer
+	auxServers [4]*auxServer
 
 	redirTable = newRedirectTable()
 	redirSvc   = &redirectService{
@@ -44,13 +46,43 @@ var (
 		tunnel:      waitForActiveTunnel,
 		waitTimeout: 12 * time.Second,
 	}
+
+	mediaRegistry = newMediaTable()
+	mediaHTTP     = newMediaServer(&mediaProxy{
+		table:  mediaRegistry,
+		port:   func() int { return auxPort(auxMedia) },
+		tunnel: waitForActiveTunnel,
+		wait:   12 * time.Second,
+	})
 )
 
 func auxHandler(kind int) func(net.Conn) {
-	if kind == auxWebKit {
+	switch kind {
+	case auxWebKit:
 		return redirSvc.handleWebKit
+	case auxMedia:
+		return mediaHTTP.handle
+	default:
+		return redirSvc.handleRedirect
 	}
-	return redirSvc.handleRedirect
+}
+
+// registerMedia records a remote media URL and returns the loopback URL the
+// player should load instead.
+func registerMedia(rawURL, cookie string) (string, error) {
+	port := auxPort(auxMedia)
+	if port <= 0 {
+		return "", errors.New("media proxy not running")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || !isMediaScheme(u) {
+		return "", errors.New("not an http(s) URL")
+	}
+	id, err := mediaRegistry.register(u, cookie)
+	if err != nil {
+		return "", err
+	}
+	return mediaLocalURL(port, id, u), nil
 }
 
 // adoptAux takes ownership of a listening socket reserved by the host for
