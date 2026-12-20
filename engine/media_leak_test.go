@@ -106,6 +106,17 @@ func TestMediaCookiesStayOnTheirDomain(t *testing.T) {
 			h.get(line, nil)
 		}
 	}
+	// A Cookie header from the player (the app's AVURLAssetHTTPHeaderFieldsKey)
+	// is forwarded unchanged, as AVFoundation itself would send it.
+	h.get(local, map[string]string{"Cookie": "fromapp=1"})
+	mu.Lock()
+	ownHeader := seen["/master.m3u8"]
+	mu.Unlock()
+	if ownHeader != "fromapp=1" {
+		t.Errorf("player's Cookie header replaced: %q", ownHeader)
+	}
+	h.get(local, nil)
+
 	mu.Lock()
 	defer mu.Unlock()
 	if seen["/master.m3u8"] != "session=s3cr3t" {

@@ -1790,7 +1790,7 @@ static void ClearLaunchGuardWhenStable(void) {
                 // Strict users are told plainly: the integrations that keep
                 // strict mode's promise for sockets, media and WebRTC are off.
                 ATNShowToast(gStrictFailClosed
-                    ? @"연속 비정상 종료로 안전 모드입니다. 이번 실행은 앱 자체 소켓·미디어·WebRTC가 실제 IP로 연결될 수 있습니다. 다시 실행하면 정상 모드로 돌아갑니다"
+                    ? @"안전 모드: 이번 실행은 앱 소켓·미디어·WebRTC가 실제 IP로 나갈 수 있습니다"
                     : @"이전 실행이 연속으로 비정상 종료되어 이번 실행은 확장 라우팅 없이 시작했습니다");
             }
         });

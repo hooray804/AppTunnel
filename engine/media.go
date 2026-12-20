@@ -327,14 +327,15 @@ func (mp *mediaProxy) client(t *Tunnel) *http.Client {
 	}
 	c := &http.Client{
 		Transport: tr,
-		// Cookies are chosen again for each redirect target instead of
-		// carrying the first hop's Cookie header along.
+		// The asset's own cookies are chosen again for each redirect target
+		// instead of carrying the first hop's Cookie header along. A Cookie
+		// header from the player keeps net/http's default handling.
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return errors.New("stopped after 10 redirects")
 			}
-			req.Header.Del("Cookie")
 			if e, ok := req.Context().Value(mediaEntryKey{}).(*mediaEntry); ok {
+				req.Header.Del("Cookie")
 				if h := e.cookieHeader(req.URL); h != "" {
 					req.Header.Set("Cookie", h)
 				}
@@ -377,7 +378,16 @@ func (mp *mediaProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out, err := http.NewRequestWithContext(context.WithValue(r.Context(), mediaEntryKey{}, entry), r.Method, target.String(), nil)
+	// A Cookie header from the player comes from the app's own header
+	// fields for the asset (AVURLAssetHTTPHeaderFieldsKey), which
+	// AVFoundation sends with every request of the asset; it is forwarded
+	// as is. Otherwise the asset's cookies are chosen per target.
+	ownCookies := r.Header.Get("Cookie") == ""
+	ctx := r.Context()
+	if ownCookies {
+		ctx = context.WithValue(ctx, mediaEntryKey{}, entry)
+	}
+	out, err := http.NewRequestWithContext(ctx, r.Method, target.String(), nil)
 	if err != nil {
 		http.Error(w, "bad target", http.StatusBadGateway)
 		return
@@ -396,9 +406,10 @@ func (mp *mediaProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasSuffix(strings.ToLower(target.Path), ".m3u8") {
 		out.Header.Del("Range") // the playlist is rewritten as a whole
 	}
-	out.Header.Del("Cookie")
-	if h := entry.cookieHeader(target); h != "" {
-		out.Header.Set("Cookie", h)
+	if ownCookies {
+		if h := entry.cookieHeader(target); h != "" {
+			out.Header.Set("Cookie", h)
+		}
 	}
 
 	dstPort, _ := strconv.Atoi(target.Port())
