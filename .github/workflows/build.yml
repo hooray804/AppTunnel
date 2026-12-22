@@ -72,6 +72,13 @@ jobs:
             -Isrc tests/version_test.c src/ATNVersion.c -o /tmp/version_test
           /tmp/version_test
 
+      - name: Launch guard host tests
+        working-directory: .
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+            -Isrc tests/launch_guard_test.c src/ATNLaunchGuard.c -o /tmp/launch_guard_test
+          /tmp/launch_guard_test
+
   build-dylib:
     name: Build Sideload AppTunnel (dylib & deb)
     runs-on: ubuntu-24.04
