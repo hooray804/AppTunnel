@@ -1,5 +1,6 @@
 #import "ATNCore.h"
 #import "ATNEngineBridge.h"
+#import "ATNLaunchGuard.h"
 #import "ATNSocketHooks.h"
 #import "ATNTriggerManager.h"
 
@@ -30,7 +31,7 @@ NSString *const ATNModeSOCKS5 = @"socks5";
 #ifdef ATN_VERSION_RAW
 #define ATN_VERSION ATN_STR(ATN_VERSION_RAW)
 #else
-#define ATN_VERSION "1.2.1"
+#define ATN_VERSION "1.3.0"
 #endif
 #ifdef ATN_COMMIT_RAW
 #define ATN_COMMIT ATN_STR(ATN_COMMIT_RAW)
@@ -145,16 +146,23 @@ static BOOL BoolPref(NSString *key, BOOL defaultVal) {
     return v != nil ? [v boolValue] : defaultVal;
 }
 
-// Whether AppTunnel is on in this app, and in strict mode, is also kept in a
-// small file without data protection, readable before the first unlock after
-// a restart when the preferences above are not (see
-// HandleLaunchBeforeFirstUnlock). It holds no address, key or name.
+// Whether AppTunnel is on in this app, in strict mode and with extended
+// routing is also kept in a small file without data protection, readable
+// before the first unlock after a restart when the preferences above are not
+// (see HandleLaunchBeforeFirstUnlock). It holds no address, key or name.
 static NSString *LaunchMarkerPath(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/AppTunnel.launch"];
 }
 
+// "strict-basic" is strict mode with extended routing off. Someone may have
+// turned it off because this app crashes with the socket hooks, so a launch
+// that cannot read the setting must not install them.
+static NSString *const kLaunchMarkerStrict = @"strict";
+static NSString *const kLaunchMarkerStrictBasic = @"strict-basic";
+
 static NSData *LaunchMarkerData(BOOL strict) {
-    return [(strict ? @"strict" : @"on") dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *text = !strict ? @"on" : ATNSettingExtendedRouting() ? kLaunchMarkerStrict : kLaunchMarkerStrictBasic;
+    return [text dataUsingEncoding:NSUTF8StringEncoding];
 }
 
 static void UpdateLaunchMarker(BOOL enabled, BOOL strict) {
@@ -187,7 +195,10 @@ void ATNSetSettingStrictFailClosed(BOOL enabled) {
 }
 
 BOOL ATNSettingExtendedRouting(void) { return BoolPref(@"extendedRouting", YES); }
-void ATNSetSettingExtendedRouting(BOOL enabled) { SavePref(@"extendedRouting", @(enabled)); }
+void ATNSetSettingExtendedRouting(BOOL enabled) {
+    SavePref(@"extendedRouting", @(enabled));
+    UpdateLaunchMarker(ATNSettingEnabled(), ATNSettingStrictFailClosed());
+}
 
 BOOL ATNSettingWebRTCBlock(void) { return BoolPref(@"webRTCBlock", YES); }
 void ATNSetSettingWebRTCBlock(BOOL enabled) { SavePref(@"webRTCBlock", @(enabled)); }
@@ -811,7 +822,8 @@ ATNVaultSharing ATNCurrentVaultSharing(void) {
 
 // Failover policy and exclusions shared by every proxy configuration.
 // Loopback is always excluded (the proxy hop itself must never be proxied);
-// LAN names only when LAN bypass is on.
+// LAN names only when LAN bypass is on (address ranges cannot be excluded
+// here; the engine handles them, see engine/lan.go).
 static void ConfigureProxyOptions(id proxy) {
     fnSetFailover((__bridge void *)proxy, !gStrictFailClosed);
     if (!fnAddExcludedDomain) return;
@@ -1497,10 +1509,13 @@ static void StartWGEngineAsync(void) {
             // another app) after launch; nothing to retry.
             gBlockReason = vaultSt == errSecDecode ? @"선택한 프로필을 이 버전에서 읽을 수 없습니다."
                                                    : @"선택한 프로필에 WireGuard 설정이 없습니다.";
-            // Close the reserved proxy port so requests are refused at once
-            // instead of queueing on a listener nobody serves.
+            // The app's proxy settings keep pointing at the reserved port for
+            // the whole launch, credentials included. Closing it would let
+            // another app bind it and receive them, so the engine parks it:
+            // a start without a configuration always fails, and a failed
+            // start keeps the port and resets connections at once.
             if (gReservedFD >= 0) {
-                close(gReservedFD);
+                ATN_StartTunnel((char *)"", gLocalUser, gLocalPass, gReservedFD, gLocalPort);
                 gReservedFD = -1;
             }
             SetTunnelState(ATNTunnelStateBlocked);
@@ -1518,7 +1533,12 @@ static void StartWGEngineAsync(void) {
             return;
         }
         SetTunnelState(ATNTunnelStateStarting);
+        // Before the engine starts, so no IPv6 socket is redirected into a
+        // tunnel that cannot carry it. An invalid config fails below anyway.
+        NSDictionary *summary = ATNInspectWGConfig(conf, NULL);
+        if (summary) ATNSocketHooksSetTunnelIPv6([summary[@"routesIPv6"] boolValue]);
         if (gDebugLog) ATN_SetConnLog(1);
+        ATN_SetBypassLAN(gBypassLAN);
         int fd = gReservedFD;
         gReservedFD = -1;
         // On failure the engine keeps the loopback port bound (parked) and
@@ -1629,6 +1649,18 @@ static void ObserveAppLifecycle(void) {
     nw_path_monitor_start(mon);
 }
 
+// Strict mode with nothing to route through: NSURLSession, WebKit and media
+// are stopped by InstallNetworkHooks, but sockets the app opens itself
+// (Cronet, gRPC, C/C++ stacks) are not and would leave from the real IP.
+// Redirect ports of 0 make the socket policy refuse every off-device
+// connection without ever calling the engine. Follows the extended routing
+// setting (and so safe mode), like the normal launch path.
+static void InstallBlockedSocketHooks(void) {
+    if (!gStrictFailClosed || !gExtendedRouting) return;
+    ATNSocketHooksSetStreamConfigurator(ATNApplyCFStreamProxy);
+    ATNSocketHooksInstall(0, 0, YES, gBypassLAN);
+}
+
 static void StartExternalProxyMode(void) {
     gActive = YES;
     NSDictionary *srv = ATNSettingProxyServer();
@@ -1663,6 +1695,7 @@ static void StartExternalProxyMode(void) {
     }
     SetTunnelState(gBlockTraffic ? ATNTunnelStateBlocked : ATNTunnelStateExternalProxy);
     InstallNetworkHooks();
+    if (gBlockTraffic) InstallBlockedSocketHooks();
 }
 
 #pragma mark - Diagnostics & Counters
@@ -1781,11 +1814,11 @@ NSString *ATNBuildDiagnosticsReport(NSDictionary<NSString *, NSString *> *extraC
 
 #pragma mark - Launch Crash Guard
 
-// Counts launches that never stayed active for a few seconds. A file written
-// atomically is used because NSUserDefaults persists asynchronously and the
-// write is lost when the process dies right away, which is exactly the case
-// this guards against. Without it a crash in the constructor would also make
-// the settings screen unreachable.
+// Counts launches in quick succession that never became stable (see
+// ATNLaunchGuard.h). A file written atomically is used because NSUserDefaults
+// persists asynchronously and the write is lost when the process dies right
+// away, which is exactly the case this guards against. Without it a crash in
+// the constructor would also make the settings screen unreachable.
 static const NSInteger kATNCrashedLaunchesBeforeSafeMode = 2;
 
 static NSString *LaunchGuardPath(void) {
@@ -1793,19 +1826,70 @@ static NSString *LaunchGuardPath(void) {
     return dir ? [dir stringByAppendingPathComponent:@"ATN.LaunchGuard"] : nil;
 }
 
+static NSString *gGuardBeforeLaunch = nil; // marker as this launch found it
+static BOOL gGuardSettled = NO;            // main thread; this launch is no longer counted
+
 static NSInteger ReadAndBumpLaunchGuard(void) {
     NSString *path = LaunchGuardPath();
     if (!path) return 0;
-    NSInteger pending = [[NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL] integerValue];
-    if (pending < 0) pending = 0;
-    [[NSString stringWithFormat:@"%ld", (long)(pending + 1)] writeToFile:path
-                                                              atomically:YES
-                                                                encoding:NSUTF8StringEncoding
-                                                                   error:NULL];
+    double now = NSDate.date.timeIntervalSince1970;
+    NSString *text = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+    gGuardBeforeLaunch = text;
+    int pending = ATNLaunchGuardPending(text.UTF8String, now);
+    char marker[64];
+    ATNLaunchGuardFormat(marker, sizeof(marker), pending, now);
+    [@(marker) writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     return pending;
 }
 
+static void RemoveLaunchGuard(void) {
+    gGuardSettled = YES;
+    NSString *path = LaunchGuardPath();
+    if (path) unlink(path.fileSystemRepresentation);
+}
+
+// Takes back only this launch's own count: a background launch that ran fine
+// says nothing about earlier crashes, which happened with the UI on screen.
+static void UncountLaunch(void) {
+    if (gGuardSettled) return;
+    gGuardSettled = YES;
+    NSString *path = LaunchGuardPath();
+    if (!path) return;
+    if (gGuardBeforeLaunch.length) {
+        [gGuardBeforeLaunch writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    } else {
+        unlink(path.fileSystemRepresentation);
+    }
+}
+
 static void ClearLaunchGuardWhenStable(void) {
+    // Launches that never become active are not crashes either: one started
+    // in the background (push, background fetch) that is still running a few
+    // seconds after launching, or one the user left again at once. Counting
+    // them turned on safe mode, which lets sockets and media out from the
+    // real IP, although nothing had crashed.
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    __block id launchToken = [nc addObserverForName:@"UIApplicationDidFinishLaunchingNotification"
+                                             object:nil
+                                              queue:nil
+                                         usingBlock:^(NSNotification *n) {
+        (void)n;
+        if (launchToken) [NSNotificationCenter.defaultCenter removeObserver:launchToken];
+        launchToken = nil;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) UncountLaunch();
+        });
+    }];
+    __block id backgroundToken = [nc addObserverForName:@"UIApplicationDidEnterBackgroundNotification"
+                                                 object:nil
+                                                  queue:nil
+                                             usingBlock:^(NSNotification *n) {
+        (void)n;
+        if (backgroundToken) [NSNotificationCenter.defaultCenter removeObserver:backgroundToken];
+        backgroundToken = nil;
+        UncountLaunch();
+    }];
+
     __block id token = nil;
     token = [NSNotificationCenter.defaultCenter addObserverForName:@"UIApplicationDidBecomeActiveNotification"
                                                             object:nil
@@ -1815,8 +1899,7 @@ static void ClearLaunchGuardWhenStable(void) {
         [NSNotificationCenter.defaultCenter removeObserver:token];
         token = nil;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            NSString *path = LaunchGuardPath();
-            if (path) [NSFileManager.defaultManager removeItemAtPath:path error:NULL];
+            RemoveLaunchGuard();
             if (gSafeMode) {
                 // Strict users are told plainly: the integrations that keep
                 // strict mode's promise for sockets, media and WebRTC are off.
@@ -1840,6 +1923,7 @@ static void StartBlocked(NSString *reason) {
     gActive = YES;
     SetTunnelState(ATNTunnelStateBlocked);
     InstallNetworkHooks();
+    InstallBlockedSocketHooks();
 }
 
 static void ShowToastWhenActive(NSString *message) {
@@ -1900,11 +1984,14 @@ static void HandleLaunchBeforeFirstUnlock(void) {
         UpdateLaunchMarker(NO, NO); // the preferences really say off
         return;
     }
-    if (![marker isEqualToData:LaunchMarkerData(YES)] || !ATNIsSupportedOS()) {
+    NSString *mode = [[NSString alloc] initWithData:marker encoding:NSUTF8StringEncoding];
+    BOOL basic = [mode isEqualToString:kLaunchMarkerStrictBasic];
+    if (!(basic || [mode isEqualToString:kLaunchMarkerStrict]) || !ATNIsSupportedOS()) {
         ShowToastWhenActive(@"재시동 후 첫 잠금 해제 전에 실행돼 이번엔 AppTunnel 없이 동작 중 · 앱을 재시작하세요");
         return;
     }
     gStrictFailClosed = YES;
+    gExtendedRouting = !basic;
     ShowToastWhenActive(@"재시동 후 첫 잠금 해제 전에 실행돼 AppTunnel이 연결을 차단 중 · 앱을 재시작하세요");
     StartBlocked(@"기기를 다시 켠 뒤 첫 잠금 해제 전에 실행되어 설정을 읽지 못했습니다.");
 }
@@ -1971,6 +2058,7 @@ static void ATNEntryPoint(void) {
             gActive = YES;
             SetTunnelState(ATNTunnelStateBlocked);
             InstallNetworkHooks();
+            InstallBlockedSocketHooks();
             return;
         }
         if (gExtendedRouting) {
@@ -1999,9 +2087,21 @@ static void ATNEntryPoint(void) {
             ATNSocketHooksSetBlockSTUN(gWebRTCBlock);
         }
 
+        // For libraries that read the environment (libcurl, gRPC, Dart).
+        // Clients send plain http:// requests to a proxy as "GET http://..."
+        // instead of CONNECT, which the local listener answers with 405, so
+        // with http_proxy set every such request failed. The socket hooks
+        // route those connections when they are installed; without them it
+        // stays set, because a refused request is better than a direct one.
+        // Another scheme is no way out: Dart ignores it and httpx refuses to
+        // start with socks5h.
         char envProxy[128];
         snprintf(envProxy, sizeof(envProxy), "http://%s:%s@127.0.0.1:%d", gLocalUser, gLocalPass, gLocalPort);
-        setenv("http_proxy", envProxy, 1);
+        if (gExtendedRouting && gRedirectPort4 > 0) {
+            unsetenv("http_proxy");
+        } else {
+            setenv("http_proxy", envProxy, 1);
+        }
         setenv("https_proxy", envProxy, 1);
         if (gBypassLAN) {
             setenv("no_proxy", "localhost,127.0.0.1,::1,.local,home.arpa", 1);

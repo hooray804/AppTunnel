@@ -65,6 +65,11 @@ typedef enum {
 bool ATNSocketPolicySetNext(ATNSocketFn fn, void *hook);
 void *ATNSocketPolicySystemFn(ATNSocketFn fn);
 void ATNSocketPolicySetTunnelRunning(bool running);
+// Whether the tunnel can carry IPv6 (assumed so until told otherwise). When
+// it cannot, connect() to an IPv6 address is refused right away instead of
+// being redirected: a redirected connect() succeeds locally and only then
+// resets, so the app takes IPv6 for working and never tries its IPv4 address.
+void ATNSocketPolicySetTunnelIPv6(bool routable);
 // Refuse UDP to the standard STUN/TURN ports (3478, 5349, 19302-19309)
 // outside strict mode too, so native WebRTC stacks cannot learn the real IP.
 void ATNSocketPolicySetBlockSTUN(bool block);

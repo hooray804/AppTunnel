@@ -209,10 +209,13 @@ func startWGPeer(t *testing.T, clientPub [32]byte) *wgPeer {
 	_ = probe.Close()
 	uapi := fmt.Sprintf("private_key=%s\nlisten_port=%d\npublic_key=%s\nallowed_ip=%s/32\n",
 		hex.EncodeToString(key.priv[:]), port, hex.EncodeToString(clientPub[:]), clientAddr)
-	if err := dev.IpcSet(uapi); err != nil {
+	// Up first: netstack also brings the device up on its own goroutine, and
+	// on hosts without IPv6 (where wireguard-go forgets the port it opened)
+	// that could move a port set at the same moment to a random one.
+	if err := dev.Up(); err != nil {
 		t.Fatal(err)
 	}
-	if err := dev.Up(); err != nil {
+	if err := dev.IpcSet(uapi); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(dev.Close)

@@ -1203,7 +1203,7 @@ static void ATNSetSharedAccessory(UITableViewCell *cell, UIView *view) {
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             if (indexPath.row == 0) {
                 cell.textLabel.text = @"WKWebView 프록시 적용";
-                cell.detailTextLabel.text = @"인앱 웹뷰·OAuth 로그인도 동일 터널로 라우팅";
+                cell.detailTextLabel.text = @"인앱 웹뷰도 동일 터널로 라우팅 (Safari 로그인 창은 제외)";
                 ATNSetSharedAccessory(cell, self.webViewSwitch);
             } else if (indexPath.row == 1) {
                 cell.textLabel.text = @"로컬 / LAN 주소 예외";

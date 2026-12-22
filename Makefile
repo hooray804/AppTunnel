@@ -18,6 +18,7 @@ AppTunnel_FILES = \
 	src/ATNDebugLog.mm \
 	src/ATNUpdate.mm \
 	src/ATNVersion.c \
+	src/ATNLaunchGuard.c \
 	src/ATNSocketHooks.mm \
 	src/ATNSocketPolicy.c \
 	src/ATNTriggerManager.mm \

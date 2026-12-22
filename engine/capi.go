@@ -12,16 +12,29 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
 
 var (
-	apiMu       sync.Mutex
-	activeTun   *Tunnel
-	lastInitErr string
-	parked      *parkedListener // guarded by apiMu
+	apiMu     sync.Mutex
+	activeTun *Tunnel
+	parked    *parkedListener // guarded by apiMu
+
+	// lastInitErr is atomic because status queries read it while a start may
+	// hold apiMu for seconds (endpoint DNS).
+	lastInitErr atomic.Pointer[string]
 )
+
+func setInitErr(msg string) { lastInitErr.Store(&msg) }
+
+func initErr() string {
+	if p := lastInitErr.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
 
 // takeParkedLocked returns the listener parked by a previous failed start.
 func takeParkedLocked() net.Listener {
@@ -72,7 +85,7 @@ func ATN_StartTunnel(confText, user, pass *C.char, listenerFD C.int, port C.int)
 		ln, err := net.FileListener(f)
 		_ = f.Close()
 		if err != nil {
-			lastInitErr = "loopback socket handoff failed"
+			setInitErr("loopback socket handoff failed")
 			return -1
 		}
 		prebound = ln
@@ -95,31 +108,32 @@ func ATN_StartTunnel(confText, user, pass *C.char, listenerFD C.int, port C.int)
 	cfg, err := ParseTunnelConfig(C.GoString(confText))
 	if err != nil {
 		parkLocked(prebound)
-		lastInitErr = err.Error()
+		setInitErr(err.Error())
 		return -1
 	}
 
 	tun, err := NewTunnel(cfg, C.GoString(user), C.GoString(pass), prebound, int(port))
 	if err != nil {
 		parkLocked(prebound)
-		lastInitErr = err.Error()
+		setInitErr(err.Error())
 		return -1
 	}
 
 	activeTun = tun
 	runningTun.Store(tun)
-	lastInitErr = ""
+	setInitErr("")
 	return C.int(tun.Port())
 }
 
+// ATN_GetStatus never waits for a start in progress: the settings screen and
+// the diagnostics report call it on the main thread.
+//
 //export ATN_GetStatus
 func ATN_GetStatus() *C.char {
-	apiMu.Lock()
-	tun, initErr := activeTun, lastInitErr
-	apiMu.Unlock()
+	tun := runningTun.Load()
 	var st map[string]any
 	if tun == nil {
-		st = map[string]any{"running": false, "error": initErr}
+		st = map[string]any{"running": false, "error": initErr()}
 	} else {
 		st = tun.Status()
 	}
@@ -264,14 +278,23 @@ func ATN_RegisterMedia(rawURL, cookie *C.char, port C.int) *C.char {
 // ATN_EnsureListeners synchronously re-binds any loopback listener that died
 // while the app was suspended. Cheap (a loopback probe per listener) and
 // meant to run on the main thread when the app returns to the foreground,
-// before its own code issues requests.
+// before its own code issues requests. A port that cannot be re-bound at the
+// first attempt is retried in the background, never while the caller waits.
 //
 //export ATN_EnsureListeners
 func ATN_EnsureListeners() {
 	if t := runningTun.Load(); t != nil {
-		t.checkListener()
+		t.ensureListener()
 	}
-	auxHealthCheck()
+	auxEnsureListeners()
+}
+
+// ATN_SetBypassLAN turns the LAN exception on or off for requests that reach
+// the local proxies (see isAttachedLAN). Call before ATN_StartTunnel.
+//
+//export ATN_SetBypassLAN
+func ATN_SetBypassLAN(enabled C.int) {
+	lanBypass.Store(enabled != 0)
 }
 
 // ATN_SetConnLog turns the in-memory connection log on or off.

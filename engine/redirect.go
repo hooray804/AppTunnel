@@ -182,34 +182,57 @@ func (s *auxServer) acceptLoop(ln net.Listener) {
 // proxy configurations and socket hooks for the whole launch.
 func (s *auxServer) relisten(old net.Listener) {
 	for attempt := 0; attempt < 20 && !s.closed.Load(); attempt++ {
-		s.mu.Lock()
-		if s.ln != old {
-			s.mu.Unlock()
+		if s.tryRelisten(old) {
 			return
 		}
-		_ = old.Close()
-		ln, err := net.Listen(s.network, net.JoinHostPort(s.host, strconv.Itoa(s.port)))
-		if err == nil {
-			s.ln = ln
-			s.mu.Unlock()
-			go s.acceptLoop(ln)
-			return
-		}
-		s.mu.Unlock()
 		time.Sleep(min(time.Duration(attempt+1)*150*time.Millisecond, 2*time.Second))
 	}
 }
 
-// healthCheck probes the listener and re-binds it if it stopped accepting.
-func (s *auxServer) healthCheck() {
+// tryRelisten makes one attempt and reports whether nothing is left to do
+// (bound again, by this call or another).
+func (s *auxServer) tryRelisten(old net.Listener) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ln != old {
+		return true
+	}
+	_ = old.Close()
+	ln, err := net.Listen(s.network, net.JoinHostPort(s.host, strconv.Itoa(s.port)))
+	if err != nil {
+		return false
+	}
+	s.ln = ln
+	go s.acceptLoop(ln)
+	return true
+}
+
+// dead returns the current listener if it stopped accepting, else nil.
+func (s *auxServer) dead() net.Listener {
 	if s == nil || s.closed.Load() {
-		return
+		return nil
 	}
 	s.mu.Lock()
 	ln := s.ln
 	s.mu.Unlock()
-	if probeLoopback(s.network, s.host, s.port) {
+	if !probeLoopback(s.network, s.host, s.port) {
+		return nil
+	}
+	return ln
+}
+
+// healthCheck probes the listener and re-binds it if it stopped accepting.
+func (s *auxServer) healthCheck() {
+	if ln := s.dead(); ln != nil {
 		s.relisten(ln)
+	}
+}
+
+// ensure is healthCheck for the main thread: one attempt, retries go on in
+// the background.
+func (s *auxServer) ensure() {
+	if ln := s.dead(); ln != nil && !s.tryRelisten(ln) {
+		go s.relisten(ln)
 	}
 }
 

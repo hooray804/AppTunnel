@@ -69,6 +69,8 @@ type Tunnel struct {
 	closed       atomic.Bool
 
 	dialTimeout time.Duration
+	// halfCloseIdle overrides halfCloseIdleTimeout in tests (0 = default).
+	halfCloseIdle time.Duration
 	// dial opens an upstream TCP connection inside the tunnel. It is the
 	// netstack dialer in production and is swappable in tests.
 	dial func(ctx context.Context, network, addr string) (net.Conn, error)
@@ -268,27 +270,34 @@ func (t *Tunnel) rebindListener(old net.Listener) {
 		return
 	}
 	for attempt := 0; attempt < 20 && !t.closed.Load(); attempt++ {
-		t.mu.Lock()
-		if t.listener != old || t.closed.Load() {
-			t.mu.Unlock()
+		if t.tryRebindListener(old) {
 			return
 		}
-		_ = old.Close()
-		ln, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(t.port)))
-		if err == nil {
-			t.listener = ln
-			t.stats.relistens.Add(1)
-			t.mu.Unlock()
-			go t.acceptLoop(ln)
-			return
-		}
-		t.mu.Unlock()
 		backoff := time.Duration(attempt+1) * 150 * time.Millisecond
 		if backoff > 2*time.Second {
 			backoff = 2 * time.Second
 		}
 		time.Sleep(backoff)
 	}
+}
+
+// tryRebindListener makes one attempt and reports whether nothing is left to
+// do (bound again, by this call or another, or the tunnel is closed).
+func (t *Tunnel) tryRebindListener(old net.Listener) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.listener != old || t.closed.Load() {
+		return true
+	}
+	_ = old.Close()
+	ln, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(t.port)))
+	if err != nil {
+		return false
+	}
+	t.listener = ln
+	t.stats.relistens.Add(1)
+	go t.acceptLoop(ln)
+	return true
 }
 
 func (t *Tunnel) refreshDynamicEndpoint() {
@@ -332,15 +341,31 @@ func (t *Tunnel) Rebind() error {
 // retrying ECONNABORTED internally and never returns an error, so the
 // accept loop alone cannot notice; only a probe can.
 func (t *Tunnel) checkListener() {
+	if ln := t.deadListener(); ln != nil {
+		t.rebindListener(ln)
+	}
+}
+
+// ensureListener is checkListener for the main thread: one attempt, retries
+// go on in the background.
+func (t *Tunnel) ensureListener() {
+	if ln := t.deadListener(); ln != nil && !t.tryRebindListener(ln) {
+		go t.rebindListener(ln)
+	}
+}
+
+// deadListener returns the main listener if it stopped accepting, else nil.
+func (t *Tunnel) deadListener() net.Listener {
 	if t.port <= 0 || t.closed.Load() {
-		return
+		return nil
 	}
 	t.mu.Lock()
 	ln := t.listener
 	t.mu.Unlock()
-	if probeLoopback("tcp4", "127.0.0.1", t.port) {
-		t.rebindListener(ln)
+	if !probeLoopback("tcp4", "127.0.0.1", t.port) {
+		return nil
 	}
+	return ln
 }
 
 const (
@@ -552,9 +577,19 @@ func (t *Tunnel) serveProxyClient(c net.Conn, requireAuth bool) {
 }
 
 func (t *Tunnel) dialTunnel(host string, port int) (net.Conn, error) {
+	address := net.JoinHostPort(host, strconv.Itoa(port))
+	if lanBypass.Load() && isAttachedLAN(host) {
+		// Not counted: the watchdog would take local traffic without any
+		// WireGuard answer for a dead tunnel and keep re-binding it.
+		if c, err := dialLAN(address); err == nil {
+			return c, nil
+		}
+		// Nobody there. A network behind the server can use the same range
+		// as this Wi-Fi (many home routers share a default).
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), t.dialTimeout)
 	defer cancel()
-	return t.dialCounted(ctx, net.JoinHostPort(host, strconv.Itoa(port)))
+	return t.dialCounted(ctx, address)
 }
 
 // dialCounted dials through the tunnel and counts the attempt. The watchdog
@@ -608,6 +643,52 @@ func (w byteCounterWriter) Write(p []byte) (int, error) {
 // pooled buffer instead of allocating its own 32 KiB per connection.
 type readerOnly struct{ io.Reader }
 
+// halfCloseIdleTimeout is how long a connection may stay silent after the
+// client finished sending. A client that closed its socket looks the same as
+// one that only shut down its sending side and still waits for the answer,
+// so the connection is kept while data arrives and for this long without any
+// (RFC 5382 asks NATs to keep a half-closed connection at least 4 minutes).
+const halfCloseIdleTimeout = 5 * time.Minute
+
+// readErrRecorder remembers a read error other than EOF, which io.Copy does
+// not tell apart from a write error.
+type readErrRecorder struct {
+	r   io.Reader
+	err error
+}
+
+func (e *readErrRecorder) Read(p []byte) (int, error) {
+	n, err := e.r.Read(p)
+	if err != nil && err != io.EOF {
+		e.err = err
+	}
+	return n, err
+}
+
+// expireHalfClosed ends the relay's download side once progress stops
+// changing for idle. Expired deadlines (not Close) wake a blocked read or
+// write; relay then closes both connections itself.
+func expireHalfClosed(client, upstream net.Conn, progress *atomic.Int64, idle time.Duration, done <-chan struct{}) {
+	ticker := time.NewTicker(idle)
+	defer ticker.Stop()
+	last := progress.Load()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			cur := progress.Load()
+			if cur == last {
+				now := time.Now()
+				_ = upstream.SetDeadline(now)
+				_ = client.SetDeadline(now)
+				return
+			}
+			last = cur
+		}
+	}
+}
+
 // relay copies both ways until either side closes. lh (may be nil) gets
 // the connection's byte counts and, from the first client bytes, its TLS
 // server name or plain-HTTP URL; port is the destination port.
@@ -621,15 +702,17 @@ func (t *Tunnel) relay(client net.Conn, clientReader *bufio.Reader, upstream net
 	defer upstream.Close()
 	defer lh.finish(nil)
 	upCtr, downCtr := lh.counters()
+	if downCtr == nil {
+		downCtr = new(atomic.Int64) // expireHalfClosed needs it without the log too
+	}
 
 	_ = client.SetDeadline(time.Time{})
 	t.stats.activeConns.Add(1)
 	defer t.stats.activeConns.Add(-1)
 
-	upDone := make(chan struct{})
+	upDone, downDone := make(chan struct{}), make(chan struct{})
 	go func() {
 		bp := relayBufPool.Get().(*[]byte)
-		defer relayBufPool.Put(bp)
 		up := byteCounterWriter{dst: upstream, ctr: &t.stats.txBytes, local: upCtr, sniff: newSniffer(lh, port)}
 		var err error
 		// Flush bytes the client pipelined behind its handshake, then read
@@ -639,20 +722,34 @@ func (t *Tunnel) relay(client net.Conn, clientReader *bufio.Reader, upstream net
 			_, err = up.Write(pending)
 			_, _ = clientReader.Discard(n)
 		}
+		src := &readErrRecorder{r: client}
 		if err == nil {
-			_, _ = io.CopyBuffer(up, readerOnly{client}, *bp)
+			_, _ = io.CopyBuffer(up, src, *bp)
 		}
+		relayBufPool.Put(bp)
 		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		} else {
 			_ = upstream.Close()
 		}
 		close(upDone)
+		// The upstream may never answer the FIN; without these the relay (a
+		// socket, two goroutines, a buffer) stayed for good.
+		if src.err != nil {
+			_ = upstream.SetDeadline(time.Now()) // client reset or reclaimed: nobody to answer
+			return
+		}
+		idle := t.halfCloseIdle
+		if idle <= 0 {
+			idle = halfCloseIdleTimeout
+		}
+		expireHalfClosed(client, upstream, downCtr, idle, downDone)
 	}()
 
 	downBP := relayBufPool.Get().(*[]byte)
 	_, _ = io.CopyBuffer(byteCounterWriter{dst: client, ctr: &t.stats.rxBytes, local: downCtr}, readerOnly{upstream}, *downBP)
 	relayBufPool.Put(downBP)
+	close(downDone)
 
 	if cw, ok := client.(interface{ CloseWrite() error }); ok {
 		_ = cw.CloseWrite()

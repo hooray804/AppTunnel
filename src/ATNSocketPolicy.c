@@ -15,6 +15,7 @@ static atomic_bool gStrict;
 static atomic_bool gBypassLAN;
 static atomic_bool gRunning;
 static atomic_bool gBlockSTUN;
+static atomic_bool gNoTunnelIPv6;
 static atomic_int gPort4;
 static atomic_int gPort6;
 
@@ -55,10 +56,13 @@ void ATNSocketPolicyInit(const ATNSocketRealFns *real, const ATNSocketEngineFns 
     atomic_store(&gStrict, strict);
     atomic_store(&gBypassLAN, bypassLAN);
     atomic_store(&gBlockSTUN, false);
+    atomic_store(&gNoTunnelIPv6, false);
     atomic_store(&gReady, true);
 }
 
 void ATNSocketPolicySetTunnelRunning(bool running) { atomic_store(&gRunning, running); }
+
+void ATNSocketPolicySetTunnelIPv6(bool routable) { atomic_store(&gNoTunnelIPv6, !routable); }
 
 void ATNSocketPolicySetBlockSTUN(bool block) { atomic_store(&gBlockSTUN, block); }
 
@@ -226,6 +230,13 @@ static ATNDecision DecideConnect(int fd, const struct sockaddr *sa, socklen_t le
     if (type == SOCK_STREAM) {
         bool strict = atomic_load(&gStrict);
         if (!atomic_load(&gRunning) && !strict) return ATNPass; // best effort: direct
+        // IPv4-mapped destinations are already reduced to IPv4 here. Refused
+        // in best-effort mode too: the tunnel is up, so passing the connection
+        // on would leak it.
+        if (d.addrLen == 16 && atomic_load(&gNoTunnelIPv6)) {
+            atomic_fetch_add(&gTCPBlocked, 1);
+            return ATNBlock;
+        }
         if (allowPrepare && PrepareRedirect(fd, &d, redir, redirLen)) {
             atomic_fetch_add(&gRedirected, 1);
             return ATNRedirect;

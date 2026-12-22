@@ -132,6 +132,16 @@ func auxHealthCheck() {
 	}
 }
 
+// auxEnsureListeners is auxHealthCheck for the main thread.
+func auxEnsureListeners() {
+	auxMu.Lock()
+	servers := auxServers
+	auxMu.Unlock()
+	for _, s := range servers {
+		s.ensure()
+	}
+}
+
 var errBadRedirect = errors.New("invalid redirect registration")
 
 func registerRedirect(v6 bool, localPort int, addr []byte, dstPort int) error {

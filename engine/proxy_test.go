@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -195,8 +196,11 @@ func TestHTTPConnectRelaysPipelinedData(t *testing.T) {
 	if _, err := io.ReadFull(br, got); err != nil || string(got) != "hello" {
 		t.Fatalf("pipelined bytes not relayed: %q %v", got, err)
 	}
-	if tun.stats.txBytes.Load() < 5 {
-		t.Fatalf("txBytes not counted: %d", tun.stats.txBytes.Load())
+	// The echo can arrive before the relay has counted what it just wrote.
+	for deadline := time.Now().Add(3 * time.Second); tun.stats.txBytes.Load() < 5; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("txBytes not counted: %d", tun.stats.txBytes.Load())
+		}
 	}
 }
 
@@ -321,5 +325,63 @@ func TestParkedListenerResetsThenHandsOver(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("listener did not accept after take (deadline not cleared?)")
+	}
+}
+
+// The host hands over its reserved socket with an empty configuration when
+// there is nothing to connect with (selected profile emptied): the start must
+// fail but keep the port, or another app could bind it and receive the
+// requests still pointed at it.
+func TestStartWithoutConfigKeepsReservedPort(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	f, err := ln.(*net.TCPListener).File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd, err := syscall.Dup(int(f.Fd())) // the engine takes ownership of this one
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	_ = ln.Close()
+
+	// cgo types cannot be named in a test file, hence reflect. nil strings
+	// read as "".
+	start := reflect.ValueOf(ATN_StartTunnel)
+	args := make([]reflect.Value, start.Type().NumIn())
+	for i := range args {
+		args[i] = reflect.Zero(start.Type().In(i))
+	}
+	args[3] = reflect.ValueOf(fd).Convert(start.Type().In(3))
+	if rc := start.Call(args)[0].Int(); rc != -1 {
+		t.Fatalf("start without configuration returned %d", rc)
+	}
+	t.Cleanup(func() {
+		apiMu.Lock()
+		defer apiMu.Unlock()
+		if ln := takeParkedLocked(); ln != nil {
+			_ = ln.Close()
+		}
+	})
+
+	if l2, err := net.Listen("tcp4", addr); err == nil {
+		_ = l2.Close()
+		t.Fatal("reserved port was released")
+	}
+	c, err := net.DialTimeout("tcp4", addr, 3*time.Second)
+	if err != nil {
+		if isTimeoutErr(err) {
+			t.Fatalf("connection hung: %v", err)
+		}
+		return // reset during the dial: refused at once
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, err := c.Read(make([]byte, 1)); err == nil || isTimeoutErr(err) {
+		t.Fatalf("expected an immediate reset, got %v", err)
 	}
 }

@@ -1,6 +1,6 @@
 Package: com.hooray804.apptunnel
 Name: AppTunnel
-Version: 1.2.1
+Version: 1.3.0
 Architecture: iphoneos-arm64
 Description: Universal sideload-only iOS 17+ WireGuard and proxy tunnel tweak
 Maintainer: hooray804

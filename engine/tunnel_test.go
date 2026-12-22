@@ -103,3 +103,51 @@ func TestHTTPConnectRejectsMissingAuth(t *testing.T) {
 	}
 	<-done
 }
+
+func TestRoutesIPv6(t *testing.T) {
+	for _, tc := range []struct {
+		address, allowed string
+		want             bool
+	}{
+		{"10.0.0.2/32", "0.0.0.0/0", false},
+		{"10.0.0.2/32", "0.0.0.0/0, ::/0", false}, // routed, but no source address
+		{"10.0.0.2/32, fd00::2/128", "0.0.0.0/0", false},
+		{"10.0.0.2/32, fd00::2/128", "", false}, // default AllowedIPs is IPv4 only
+		{"10.0.0.2/32, fd00::2/128", "0.0.0.0/0, ::/0", true},
+		{"10.0.0.2/32, fd00::2/128", "0.0.0.0/0, 2001:db8:1::/48", true}, // partial: never refuse
+		{"fd00::2/128", "::/0", true},
+	} {
+		conf := strings.Replace(sampleValidConf(), "Address = ", "Address = "+tc.address+"\n#", 1)
+		conf = strings.Replace(conf, "AllowedIPs = ", "#", 1)
+		if tc.allowed != "" {
+			conf += "\nAllowedIPs = " + tc.allowed + "\n"
+		}
+		cfg, err := ParseTunnelConfig(conf)
+		if err != nil {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		if got := cfg.RoutesIPv6(); got != tc.want {
+			t.Errorf("%+v: RoutesIPv6 = %v (addrs %v, allowed %v)", tc, got, cfg.LocalAddrs, cfg.AllowedIPs)
+		}
+		if cfg.SafeSummary()["routesIPv6"] != tc.want {
+			t.Errorf("%+v: summary does not carry routesIPv6", tc)
+		}
+	}
+}
+
+func TestMTUIsCappedNotRejected(t *testing.T) {
+	for in, want := range map[string]int{"1280": 1280, "1420": 1420, "1500": 1500, "1501": 1500, "9000": 1500, "65535": 1500} {
+		cfg, err := ParseTunnelConfig(strings.Replace(sampleValidConf(), "MTU = 1280", "MTU = "+in, 1))
+		if err != nil {
+			t.Fatalf("MTU %s: %v", in, err)
+		}
+		if cfg.MTU != want || cfg.SafeSummary()["mtu"] != want {
+			t.Errorf("MTU %s: got %d, want %d", in, cfg.MTU, want)
+		}
+	}
+	for _, in := range []string{"1279", "0", "-1", "65536", "abc"} {
+		if _, err := ParseTunnelConfig(strings.Replace(sampleValidConf(), "MTU = 1280", "MTU = "+in, 1)); err == nil {
+			t.Errorf("MTU %s must still be rejected", in)
+		}
+	}
+}

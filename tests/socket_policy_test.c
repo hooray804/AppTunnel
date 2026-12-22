@@ -399,6 +399,73 @@ int main(void) {
     init(p4, p6, false, true, true);
     CHECK(ATNSocketPolicySetNext(ATNSocketFnConnect, (void *)otherHook), "re-init must reset the chain");
 
+    // 10. Blocked launch: strict with no redirect listeners at all. Nothing may
+    //     leave the device or reach the engine; loopback and LAN still work.
+    init(0, 0, true, true, false);
+    {
+        int before = registrations;
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in far = v4("203.0.113.5", 443);
+        errno = 0;
+        CHECK(ATNHook_connect(fd, (struct sockaddr *)&far, sizeof(far)) == -1 && errno == ENETUNREACH,
+              "blocked launch must refuse TCP");
+        struct sockaddr_in loop = v4("127.0.0.1", p4);
+        CHECK(ATNHook_connect(fd, (struct sockaddr *)&loop, sizeof(loop)) == 0, "loopback must work after a refusal");
+        struct sockaddr_storage peer;
+        socklen_t plen = sizeof(peer);
+        CHECK(ATNHook_getpeername(fd, (struct sockaddr *)&peer, &plen) == 0, "getpeername must work without redirect ports");
+        close(fd);
+        int u = socket(AF_INET, SOCK_DGRAM, 0);
+        errno = 0;
+        CHECK(ATNHook_sendto(u, "x", 1, 0, (struct sockaddr *)&far, sizeof(far)) == -1 && errno == EHOSTUNREACH,
+              "blocked launch must refuse UDP");
+        close(u);
+        CHECK(registrations == before, "blocked launch must not call the engine");
+    }
+
+    // 11. A tunnel without IPv6: IPv6 destinations are refused at once in both
+    //     modes, everything else behaves as before. The decision depends on
+    //     the destination only, so an IPv4 socket stands in for the app's
+    //     IPv6 one and the test also runs on hosts without IPv6.
+    for (int strict = 0; strict <= 1; strict++) {
+        init(p4, 0, strict, true, true);
+        ATNSocketPolicySetTunnelIPv6(false);
+        struct sockaddr_in6 far6 = v6("2001:db8::5", 443);
+        int before = registrations;
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        errno = 0;
+        CHECK(ATNHook_connect(fd, (struct sockaddr *)&far6, sizeof(far6)) == -1 && errno == ENETUNREACH,
+              "IPv6 must be refused without tunnel IPv6 (strict=%d)", strict);
+        CHECK(registrations == before, "refused IPv6 must not reach the engine");
+        CHECK(localPort(fd) == 0, "a refused socket must stay unbound");
+
+        // The app's fallback to IPv4, on the same socket and IPv4-mapped.
+        struct sockaddr_in6 mapped = v6("::ffff:203.0.113.5", 443);
+        CHECK(ATNHook_connect(fd, (struct sockaddr *)&mapped, sizeof(mapped)) == 0 && registrations == before + 1,
+              "IPv4-mapped must still be redirected (strict=%d)", strict);
+        CHECK(echoRoundTrip(fd), "no data after falling back to IPv4 (strict=%d)", strict);
+        close(fd);
+
+        // With tunnel IPv6 the same destination is redirected.
+        ATNSocketPolicySetTunnelIPv6(true);
+        before = registrations;
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(ATNHook_connect(fd, (struct sockaddr *)&far6, sizeof(far6)) == 0 && registrations == before + 1,
+              "IPv6 must be redirected when the tunnel has it (strict=%d)", strict);
+        close(fd);
+    }
+    // Tunnel down in best-effort mode: direct IPv6 connections stay allowed.
+    init(p4, 0, false, true, false);
+    ATNSocketPolicySetTunnelIPv6(false);
+    {
+        unsigned long long before = ATNSocketPolicyCounters().tcpBlocked;
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        struct sockaddr_in6 far6 = v6("2001:db8::5", 443);
+        ATNHook_connect(fd, (struct sockaddr *)&far6, sizeof(far6)); // wrong family for this fd: the system refuses it
+        CHECK(ATNSocketPolicyCounters().tcpBlocked == before, "best-effort mode without a tunnel must not block IPv6");
+        close(fd);
+    }
+
     ATNSocketCounters c = ATNSocketPolicyCounters();
     printf("redirected=%llu tcpBlocked=%llu udpBlocked=%llu\n", (unsigned long long)c.redirected,
            (unsigned long long)c.tcpBlocked, (unsigned long long)c.udpBlocked);

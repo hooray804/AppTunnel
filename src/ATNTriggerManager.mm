@@ -35,6 +35,7 @@ static UIWindow *ATNFindKeyWindow(void) {
 @property(nonatomic) BOOL volumeObserverInstalled;
 @property(nonatomic) float lastNotifiedVolume;
 @property(nonatomic) CFTimeInterval lastKVOEventAt;
+@property(nonatomic) BOOL waitingForOtherAudio; // shortcut off while another app plays
 @end
 
 @implementation ATNTriggerHost
@@ -75,7 +76,17 @@ static UIWindow *ATNFindKeyWindow(void) {
     // audio session is active. Activate only a mixable session: activating
     // a non-mixable category the app chose would stop other apps' audio.
     NSString *category = session.category;
+    // An app that never chose a category has SoloAmbient, which silences other
+    // apps when it plays a sound; Ambient mixes instead. In an app that does
+    // not use AppTunnel, leave that alone while another app is playing: the
+    // shortcut can wait until the music stops, the app's behavior must not
+    // change. With nothing else playing the two sound the same.
+    self.waitingForOtherAudio = NO;
     if ([category isEqualToString:AVAudioSessionCategorySoloAmbient]) {
+        if (!ATNSettingEnabled() && session.isOtherAudioPlaying) {
+            self.waitingForOtherAudio = YES;
+            return;
+        }
         if ([session setCategory:AVAudioSessionCategoryAmbient
                      withOptions:AVAudioSessionCategoryOptionMixWithOthers
                            error:nil]) {
@@ -167,7 +178,9 @@ static int ATNVolumeDirection(float from, float to) {
     if (![NSUserDefaults.standardUserDefaults boolForKey:kHintShownKey]) {
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:kHintShownKey];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            ATNShowToast(@"볼륨 업·다운·업·다운으로 AppTunnel 설정을 열 수 있습니다");
+            ATNShowToast(self.waitingForOtherAudio
+                ? @"음악을 멈추고 앱으로 돌아온 뒤 볼륨 업·다운·업·다운을 누르면 AppTunnel 설정이 열립니다"
+                : @"볼륨 업·다운·업·다운으로 AppTunnel 설정을 열 수 있습니다");
         });
     }
 }

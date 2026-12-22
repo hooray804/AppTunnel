@@ -24,6 +24,9 @@ char *ATN_RegisterMedia(char *url, char *cookie, int port);
 // Re-binds loopback listeners reclaimed during suspension (call on foreground).
 void ATN_EnsureListeners(void);
 
+// LAN exception for requests that reach the local proxies; set before starting.
+void ATN_SetBypassLAN(int enabled);
+
 // Debug connection log (in memory). Free ATN_GetConnLog's result with ATN_FreeString.
 void ATN_SetConnLog(int enabled);
 char *ATN_GetConnLog(unsigned long long after);

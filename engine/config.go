@@ -26,6 +26,13 @@ type TunnelConfig struct {
 	Keepalive    int
 }
 
+// maxTunnelMTU caps the configured MTU. wireguard-go's iOS build uses
+// 1700-byte packet buffers, so larger packets were cut short and every
+// connection stalled once it sent a full-sized one. A larger value is
+// lowered instead of rejected: rejecting it would turn a stored profile that
+// used to start into one that does not.
+const maxTunnelMTU = 1500
+
 func decodeWGKeyHex(raw string) (string, error) {
 	b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
 	if err != nil || len(b) != 32 {
@@ -117,7 +124,7 @@ func ParseTunnelConfig(raw string) (*TunnelConfig, error) {
 				if err != nil || n < 1280 || n > 65535 {
 					return nil, errors.New("MTU must be between 1280 and 65535")
 				}
-				cfg.MTU = n
+				cfg.MTU = min(n, maxTunnelMTU)
 			case "preup", "postup", "predown", "postdown":
 				return nil, fmt.Errorf("shell hook %q is not permitted", key)
 			}
@@ -202,6 +209,29 @@ func ParseTunnelConfig(raw string) (*TunnelConfig, error) {
 	return cfg, nil
 }
 
+// RoutesIPv6 reports whether the tunnel can carry any IPv6 at all: it needs
+// an IPv6 address of its own and at least one IPv6 AllowedIPs prefix
+// (WireGuard drops packets no peer is allowed). A partial IPv6 route counts:
+// the caller must not refuse destinations that may work.
+func (c *TunnelConfig) RoutesIPv6() bool {
+	hasAddr := false
+	for _, a := range c.LocalAddrs {
+		if a.Is6() {
+			hasAddr = true
+			break
+		}
+	}
+	if !hasAddr {
+		return false
+	}
+	for _, pfx := range c.AllowedIPs {
+		if pfx.Addr().Is6() {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *TunnelConfig) ToUAPI(resolvedEndpoint netip.AddrPort) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "private_key=%s\n", c.PrivateKeyHex)
@@ -238,5 +268,6 @@ func (c *TunnelConfig) SafeSummary() map[string]any {
 		"mtu":              c.MTU,
 		"keepalive":        c.Keepalive,
 		"hasPresharedKey":  c.PresharedKeyHex != "",
+		"routesIPv6":       c.RoutesIPv6(),
 	}
 }

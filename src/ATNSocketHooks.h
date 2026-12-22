@@ -13,6 +13,8 @@ extern "C" {
 // the WireGuard engine's own sockets) are never touched. Call once.
 void ATNSocketHooksInstall(int redirectPort4, int redirectPort6, BOOL strict, BOOL bypassLAN);
 void ATNSocketHooksSetTunnelRunning(BOOL running);
+// Whether the tunnel can carry IPv6; see ATNSocketPolicySetTunnelIPv6.
+void ATNSocketHooksSetTunnelIPv6(BOOL routable);
 
 // Called for every socket stream pair created from the app's own images
 // (CFStreamCreatePairWithSocketToHost/ToCFHost) so a SOCKS proxy can be set

@@ -358,6 +358,8 @@ void ATNSocketHooksInstall(int redirectPort4, int redirectPort6, BOOL strict, BO
 
 void ATNSocketHooksSetTunnelRunning(BOOL running) { ATNSocketPolicySetTunnelRunning(running); }
 
+void ATNSocketHooksSetTunnelIPv6(BOOL routable) { ATNSocketPolicySetTunnelIPv6(routable); }
+
 BOOL ATNSocketHooksInstalled(void) { return atomic_load(&gInstalled); }
 
 NSDictionary *ATNSocketHookCounters(void) {
